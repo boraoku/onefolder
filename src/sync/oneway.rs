@@ -87,8 +87,11 @@ pub struct Preview {
     /// Files on both sides that are the same.
     pub unchanged: u64,
     /// Files the dry run compared on both sides (its `checks`), changed or
-    /// not: what the real copy checks too.
+    /// not: what the real copy checks too. From rclone 1.76.0 it also
+    /// counts the folders whose time would be set, as the real copy does.
     pub checked: u64,
+    /// The folders among `checked`: 0 before rclone 1.76.0.
+    pub checked_folders: u64,
     /// Files only on the destination, which one-way leaves alone.
     pub destination_only: u64,
     /// The job's own exclude patterns.
@@ -119,9 +122,10 @@ pub struct Preview {
 impl Preview {
     /// Classifies the dry run's would-be copies against the destination
     /// listing. `stats` is the dry run's last stats line: its `checks` are
-    /// the files found on both sides, so the unchanged ones are the checks
-    /// that will not be copied, and the destination-only ones are the
-    /// listed files that were not checked.
+    /// the files found on both sides (less, from rclone 1.76.0, one per
+    /// folder whose time would be set), so the unchanged ones are the
+    /// checks that will not be copied, and the destination-only ones are
+    /// the listed files that were not checked.
     pub fn build(
         dry_run: &[Event],
         stats: Option<&Stats>,
@@ -130,9 +134,16 @@ impl Preview {
     ) -> Preview {
         let mut preview = Preview::default();
         let mut seen = HashSet::new();
+        let mut folder_times = HashSet::new();
         let listed_nfc = super::nfc_set(listing);
         for event in dry_run {
             let Event::Skipped(s) = event else { continue };
+            // A folder the destination lacks is logged with objectType
+            // `string`, so not `is_dir`: the action says it is a folder.
+            if s.action == "set directory modification time" {
+                folder_times.insert(s.object.as_str());
+                continue;
+            }
             if s.is_dir || !seen.insert(s.object.clone()) {
                 continue;
             }
@@ -160,10 +171,17 @@ impl Preview {
                 _ => {}
             }
         }
+        // rclone 1.76.0 and newer also count a check for each folder whose
+        // time the copy sets (or would set, in this dry run), and say so
+        // with `updatedDirs` in the stats; 1.75 and older count files only.
         let checks = stats.map_or(0, |s| s.checks);
         preview.checked = checks;
-        preview.unchanged = checks.saturating_sub(preview.changed.len() as u64);
-        preview.destination_only = listed_files.saturating_sub(checks);
+        if stats.is_some_and(|s| s.updated_dirs.is_some()) {
+            preview.checked_folders = (folder_times.len() as u64).min(checks);
+        }
+        let file_checks = checks - preview.checked_folders;
+        preview.unchanged = file_checks.saturating_sub(preview.changed.len() as u64);
+        preview.destination_only = listed_files.saturating_sub(file_checks);
         preview
     }
 
@@ -215,7 +233,12 @@ impl Preview {
     /// moved file, now on the destination under its new name, is one more
     /// check; it sends every new and changed file except those whose time
     /// alone is set, and a move that failed is uploaded instead (checked
-    /// against rclone 1.75.2).
+    /// against rclone 1.75.2). rclone 1.76.0 and newer also check each
+    /// folder whose time they set, as the dry run did; once files have
+    /// moved, the copy may set fewer (a folder the moves made gets its time
+    /// set only when it differs from the source's by more than the modify
+    /// window, seen with 1.76.0), so the folders are left out and rclone's
+    /// own total is shown where it is larger.
     pub fn expected(&self, moved_files: u64, moved_bytes: u64) -> Expected {
         let changed = self.changed.iter().filter(|f| !f.modtime_only).count();
         let mut transfers = (self.new.len() + changed) as u64;
@@ -224,8 +247,13 @@ impl Preview {
             transfers += (self.moves.len() as u64).saturating_sub(moved_files);
             bytes += self.move_bytes.saturating_sub(moved_bytes);
         }
+        let checked = if moved_files > 0 {
+            self.checked - self.checked_folders
+        } else {
+            self.checked
+        };
         Expected {
-            checks: self.checked + moved_files,
+            checks: checked + moved_files,
             transfers,
             bytes,
         }
@@ -1523,9 +1551,18 @@ mod tests {
         })
     }
 
+    /// The recorded dry run, and the same tree's dry run as rclone 1.75.2
+    /// recorded it (kept by hand: the recorder never writes it), whose
+    /// checks hold no folders.
     #[test]
     fn preview_from_the_recorded_dry_run_and_listing() {
-        let events = events::decode_all(&fixture("copy-dry-run.jsonl"));
+        for name in ["copy-dry-run.jsonl", "copy-dry-run-1.75.2.jsonl"] {
+            preview_from_a_recorded_dry_run(name);
+        }
+    }
+
+    fn preview_from_a_recorded_dry_run(name: &str) {
+        let events = events::decode_all(&fixture(name));
         let entries = listing::parse_lsjson(&fixture("lsjson.json")).unwrap();
         let set: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
         let p = Preview::build(&events, last_stats(&events), &set, entries.len() as u64);
@@ -1543,9 +1580,12 @@ mod tests {
             [("Projects/2026/budget.xlsx", false), ("touched.txt", true)]
         );
         assert_eq!((p.new_bytes, p.changed_bytes), (12, 10));
-        assert_eq!(p.unchanged, 1, "same.txt");
-        assert_eq!(p.destination_only, 1, "only-on-destination.txt");
+        assert_eq!(p.unchanged, 1, "{name}: same.txt");
+        assert_eq!(p.destination_only, 1, "{name}: only-on-destination.txt");
         assert_eq!(p.total_bytes(), 22);
+        // rclone 1.76.0 and newer also check `Projects` and
+        // `Projects/2026`, whose times the copy sets.
+        assert_eq!(p.checked - p.checked_folders, 3, "{name}");
     }
 
     #[test]
@@ -1580,6 +1620,20 @@ mod tests {
         assert_eq!((p.new_bytes, p.changed_bytes), (100, 50));
         assert_eq!(p.unchanged, 3);
         assert_eq!(p.destination_only, 1);
+        // rclone 1.76.0 and newer count the folder `a`, whose time would be
+        // set, as a check too, and say so with `updatedDirs`; a folder the
+        // destination lacks (`b`, logged without a Directory type) counts
+        // the same. The files are classified as before.
+        let mut plan_176 = plan.clone();
+        plan_176.push(skip("set directory modification time", "b", 0, false));
+        let stats = Stats {
+            checks: 7,
+            updated_dirs: Some(0),
+            ..Stats::default()
+        };
+        let p = Preview::build(&plan_176, Some(&stats), &listing, 6);
+        assert_eq!((p.new.len(), p.changed.len()), (1, 2));
+        assert_eq!((p.checked, p.unchanged, p.destination_only), (7, 3, 1));
         // An empty destination: everything is new, nothing is left alone.
         let p = Preview::build(&plan[..1], None, &HashSet::new(), 0);
         assert_eq!((p.new.len(), p.unchanged, p.destination_only), (1, 0, 0));
@@ -1829,19 +1883,30 @@ mod tests {
         assert_eq!(summary.bytes, 0, "nothing uploaded");
         assert_eq!(summary.moved, Some(Moved { files: 3, bytes: 8 }));
         // The moved files are checked by the copy, not sent: the totals
-        // from the preview are where rclone ended.
+        // from the preview are where rclone ended, four files checked.
+        // rclone 1.76.0 and newer also count each folder whose time the
+        // copy sets (`updatedDirs`): `Docs` and `New`, made by the moves,
+        // only when their times differ from the source's by more than the
+        // modify window, so those are not expected and rclone's own total
+        // is shown where it is larger.
         let end = r.last_stats.as_ref().expect("stats from the copy");
+        let folders = end.updated_dirs.unwrap_or(0);
         assert_eq!(
             r.expected,
             [Expected {
-                checks: 4,
+                checks: end.total_checks - folders,
                 transfers: 0,
                 bytes: 0,
             }]
         );
         assert_eq!(
-            (end.total_checks, end.total_transfers, end.total_bytes),
-            (4, 0, 0)
+            (
+                end.total_checks - folders,
+                end.total_transfers,
+                end.total_bytes
+            ),
+            (4, 0, 0),
+            "{end:?}"
         );
         assert_eq!(summary.destination_only, Some(0));
         for (rel, text) in [
@@ -2070,6 +2135,13 @@ mod tests {
         // Uploaded again: as with no moves.
         p.choose_moves(MovesChoice::Upload);
         assert_eq!(total(p.expected(0, 0)), (40, 3, 15));
+        // rclone 1.76.0 and newer: 4 of the 40 checks were folders whose
+        // time the copy sets. Without moves the copy sets them all; after
+        // a move it may set fewer, so they are left out.
+        p.checked_folders = 4;
+        assert_eq!(total(p.expected(0, 0)), (40, 3, 15));
+        p.choose_moves(MovesChoice::Move);
+        assert_eq!(total(p.expected(1, 3)), (37, 2, 12));
     }
 
     #[test]

@@ -4561,6 +4561,26 @@ impl Pty {
     /// modes ignored). ratatui writes only the cells that changed, so the
     /// raw output cannot be searched for a phrase.
     fn screen(&self) -> Vec<String> {
+        self.replay(|_| {})
+    }
+
+    /// Whether `want` was on the screen at any moment, even one that has
+    /// since been redrawn or left (a run screen's note, say).
+    fn was_shown(&self, want: &str) -> bool {
+        let mut shown = false;
+        let rows = self.replay(|grid| {
+            shown = shown
+                || grid
+                    .iter()
+                    .any(|row| row.iter().collect::<String>().contains(want));
+        });
+        shown || rows.iter().any(|row| row.contains(want))
+    }
+
+    /// Replays the output as [`Pty::screen`] describes, handing the grid
+    /// to `seen` before each cursor move and each clear, and gives back
+    /// the screen at the end.
+    fn replay(&self, mut seen: impl FnMut(&[Vec<char>])) -> Vec<String> {
         let (rows, cols) = (30usize, 120usize);
         let mut grid = vec![vec![' '; cols]; rows];
         let (mut r, mut c) = (0usize, 0usize);
@@ -4589,13 +4609,16 @@ impl Pty {
                         .collect();
                     match last {
                         'H' | 'f' => {
+                            seen(&grid);
                             r = nums.first().copied().unwrap_or(1).max(1) - 1;
                             c = nums.get(1).copied().unwrap_or(1).max(1) - 1;
                         }
                         'J' if nums.first() == Some(&2) => {
+                            seen(&grid);
                             grid = vec![vec![' '; cols]; rows];
                         }
                         'h' | 'l' if params.starts_with("?1049") => {
+                            seen(&grid);
                             grid = vec![vec![' '; cols]; rows];
                         }
                         _ => {}
@@ -5468,14 +5491,15 @@ fn u_on_the_jobs_list_runs_a_job_without_questions() {
     p.wait_printed("Press any key to go back to the jobs list.");
     p.press(b" ");
     p.wait("Ran documents");
+    // A note on the run screen: ratatui writes only the cells that
+    // changed, so the phrase may not be whole in the raw output (it was
+    // not on Ubuntu), and is looked for on the replayed screen instead.
+    let removed_note = p.was_shown(&format!("stale lock left by process {pid}"));
     p.press(b"q");
     let all = p.finish();
     assert!(all.contains("EXIT=0"), "{all}");
     asked_nothing(&all);
-    assert!(
-        all.contains(&format!("stale lock left by process {pid}")),
-        "{all}"
-    );
+    assert!(removed_note, "{all}");
     assert!(!lock.exists());
     assert!(w.path("dst/a.txt").exists());
     assert!(

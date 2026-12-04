@@ -1,4 +1,4 @@
-# rclone exit code of each recorded run, from rclone v1.75.2
+# rclone exit code of each recorded run, from rclone v1.76.0
 copy-dry-run 0
 copy-real 0
 copy-nothing 0

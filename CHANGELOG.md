@@ -6,6 +6,19 @@ versioning; the release workflow publishes a version when its tag (such as
 the Unreleased section to `## <version> - <date>`, which dist uses as the
 release notes.
 
+## Unreleased
+
+### Fixed
+
+- With rclone 1.76 or newer, a one-way preview and its summary counted
+  folders as unchanged files: rclone now counts a check for each folder
+  whose modification time it sets, so `Unchanged` (and the `unchanged`
+  JSON field) read one more for each folder that a new or changed file
+  went into. After files were moved, the run screen's checked total
+  could also stay above what the copy reached (`4 of 6 checked`).
+  `Unchanged` counts files only again, and the checked total no longer
+  stays above what the copy reached; rclone 1.75 and older are unaffected.
+
 ## 0.6.0 - 2026-12-04
 
 ### Run without questions

@@ -170,6 +170,7 @@ expression: events
     "checks": 20,
     "totalChecks": 20,
     "listed": "[listed]",
+    "updatedDirs": 0,
     "errors": 0,
     "deletes": 6,
     "eta": null,
