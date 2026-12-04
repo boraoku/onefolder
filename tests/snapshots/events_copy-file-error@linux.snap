@@ -55,6 +55,7 @@ expression: events
     "checks": 2,
     "totalChecks": 2,
     "listed": "[listed]",
+    "updatedDirs": 0,
     "errors": 1,
     "deletes": 0,
     "eta": null,

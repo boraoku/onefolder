@@ -130,7 +130,7 @@ mkdir -p "$T/remote"
 record copy-alias copy "$T/a/src" onefolder-test:Backups/Documents "${FLAGS[@]}" "${EXCLUDES[@]}" --fast-list
 "$RCLONE" lsjson -R --files-only --fast-list "${EXCLUDES[@]}" onefolder-test:Backups/Documents 2>/dev/null | sanitise > "$OUT/lsjson-alias.json"
 echo "recorded lsjson-alias"
-"$RCLONE" size --json "$T/a/dst" 2>/dev/null > "$OUT/size.json"
+"$RCLONE" size --json "$T/a/dst" 2>/dev/null | sanitise > "$OUT/size.json"
 echo "recorded size"
 
 # 11. Ctrl-C mid-transfer: a large sparse file, a bandwidth limit and no
