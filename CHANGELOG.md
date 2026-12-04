@@ -18,6 +18,11 @@ release notes.
   could also stay above what the copy reached (`4 of 6 checked`).
   `Unchanged` counts files only again, and the checked total no longer
   stays above what the copy reached; rclone 1.75 and older are unaffected.
+- A stale lock is no longer taken for a running rclone or OneFolder just
+  because another program that reused the process id has `rclone` or
+  `onefolder` in its name or, on macOS, in the folder it was started from
+  (`rclone-browser`, `~/rclone-backups/vim`); only the program's own file
+  name counts.
 
 ## 0.6.0 - 2026-12-04
 

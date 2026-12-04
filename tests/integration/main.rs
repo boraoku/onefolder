@@ -4843,13 +4843,14 @@ source = "{src3}"
         self.write("src3/c.txt", "c");
     }
 
-    /// A live process whose name says OneFolder holds `job`'s run lock, as
-    /// another run of it would. The lock goes with the returned guard.
+    /// A live process named `onefolder` holds `job`'s run lock, as another
+    /// run of it would. The lock goes with the returned guard.
     fn hold_lock(&self, job: &str) -> KillOnDrop {
         // A link, so ps names the process after it (a copy of a system
         // binary is not allowed to run on macOS).
-        let holder = self.path("onefolder-holder");
+        let holder = self.path("holder/onefolder");
         if !holder.exists() {
+            fs::create_dir_all(self.path("holder")).unwrap();
             std::os::unix::fs::symlink("/bin/sleep", &holder).unwrap();
         }
         let child = StdCommand::new(&holder).arg("120").spawn().unwrap();
