@@ -470,6 +470,41 @@ mod tests {
         let path = dir.join(BINARY);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        wait_until_runnable(&path);
+    }
+
+    /// Linux refuses to run a file that any process holds open for
+    /// writing ("Text file busy"), and a process another test forks while
+    /// the script is being written holds a copy of the write handle until
+    /// it starts its own program. Starting the script once, until that
+    /// works, waits those copies out; no new one can appear, as the
+    /// handle is closed by then. The run is stopped straight away.
+    #[cfg(unix)]
+    fn wait_until_runnable(path: &Path) {
+        use std::io::ErrorKind;
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let started = Command::new(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            match started {
+                Ok(mut child) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                Err(e)
+                    if e.kind() == ErrorKind::ExecutableFileBusy && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("{} does not run: {e}", path.display()),
+            }
+        }
     }
 
     #[cfg(unix)]
