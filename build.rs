@@ -1,8 +1,27 @@
 //! Records the short git commit for `onefolder version`. Falls back to
-//! `unknown` outside a git checkout or before the first commit.
+//! `unknown` outside a git checkout or before the first commit. On Windows
+//! builds it also embeds the program's version info and manifest.
 
 use std::path::Path;
 use std::process::Command;
+
+// No visible effect for this program (nothing here calls the version
+// APIs): runs as the invoking user, and declares Windows 10 and 11 (one
+// GUID covers both).
+const MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+<trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+<security>
+<requestedPrivileges>
+<requestedExecutionLevel level="asInvoker" uiAccess="false" />
+</requestedPrivileges>
+</security>
+</trustInfo>
+<compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+<application>
+<supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+</application>
+</compatibility>
+</assembly>"#;
 
 fn main() {
     let commit = Command::new("git")
@@ -24,4 +43,20 @@ fn main() {
         }
     }
     println!("cargo:rerun-if-changed=build.rs");
+
+    // The target's OS, not the host's (`cfg!` here would be the host). The
+    // name, version and publisher shown in Explorer and Task Manager; file
+    // and product version come from the Cargo package version.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set("ProductName", "OneFolder")
+            .set("FileDescription", "OneFolder")
+            .set("CompanyName", "Bora Okumusoglu")
+            .set("LegalCopyright", "Copyright (c) 2026 Bora Okumusoglu")
+            .set("OriginalFilename", "onefolder.exe")
+            .set("InternalName", "onefolder.exe")
+            .set_manifest(MANIFEST);
+        res.compile()
+            .expect("embed the Windows version info and manifest");
+    }
 }

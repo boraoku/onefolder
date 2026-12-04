@@ -86,6 +86,19 @@ jobs:
         run: rclone version
       - name: Build
         run: cargo build
+      # build.rs embeds these; without them the exe has no name, version or
+      # publisher, which antivirus software holds against it.
+      - name: Version info and manifest are embedded
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = "$PWD\target\debug\onefolder.exe"
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $info = (Get-Item $exe).VersionInfo
+          $info | Format-List ProductName, FileDescription, CompanyName, LegalCopyright, OriginalFilename, FileVersion, ProductVersion
+          if ($info.ProductName -ne 'OneFolder') { throw "ProductName is '$($info.ProductName)'" }
+          if (-not $info.FileVersion.StartsWith($version)) { throw "FileVersion is '$($info.FileVersion)', expected $version" }
+          $bytes = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+          if (-not $bytes.Contains('requestedExecutionLevel')) { throw 'no manifest embedded' }
       - name: Add a job and run it twice
         env:
           NO_COLOR: "1"

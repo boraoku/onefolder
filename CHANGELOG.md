@@ -6,6 +6,14 @@ versioning; the release workflow publishes a version when its tag (such as
 the Unreleased section to `## <version> - <date>`, which dist uses as the
 release notes.
 
+## Unreleased
+
+### Changed
+
+- The Windows program, `onefolder.exe`, now carries its name, version and
+  publisher details (shown in its Properties and in Task Manager), which
+  helps antivirus software recognise it.
+
 ## 0.6.0 - 2026-12-04
 
 ### Run without questions
