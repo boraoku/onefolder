@@ -85,6 +85,12 @@ pub struct Stats {
     /// rclone says: 1.75.2 does, older releases may not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listed: Option<u64>,
+    /// Folders whose modification time was set, when rclone says: 1.76.0
+    /// added it, in the release that began counting each such folder as a
+    /// check (in a dry run too, where it stays 0), so its presence says
+    /// `checks` holds folders as well as files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_dirs: Option<u64>,
     pub errors: u64,
     pub deletes: u64,
     /// Seconds left, when rclone can tell.
@@ -776,6 +782,23 @@ mod tests {
         ]);
         assert_eq!(redacted[0]["listed"], LISTED);
         assert!(redacted[1]["listed"].is_null());
+    }
+
+    #[test]
+    fn updated_dirs_is_decoded() {
+        // A real copy's last stats line as rclone 1.76.0 prints it: three
+        // files on both sides and the two folders whose time it set make
+        // five checks.
+        let line = r#"{"time":"2026-12-04T16:18:48.768582+11:00","level":"notice","msg":"\nTransferred:   \t         22 B / 22 B, 100%, 0 B/s, ETA -\nChecks:                 5 / 5, 100%, Listed 14\nUpdated dirs:           2\nTransferred:            3 / 3, 100%\nServer Side Copies:     3 @ 22 B\nElapsed time:         0.0s\n\n","stats":{"bytes":22,"checks":5,"deletedDirs":0,"deletes":0,"elapsedTime":0.000810583,"errors":0,"eta":null,"fatalError":false,"listed":14,"renames":0,"retryError":false,"serverSideCopies":3,"serverSideCopyBytes":22,"serverSideMoveBytes":0,"serverSideMoves":0,"speed":0,"totalBytes":22,"totalChecks":5,"totalTransfers":3,"transferTime":0.000550667,"transfers":3,"updatedDirs":2},"source":"accounting/stats.go:554"}"#;
+        match decode(line) {
+            Event::Stats(s) => assert_eq!((s.updated_dirs, s.checks), (Some(2), 5)),
+            other => panic!("{other:?}"),
+        }
+        // 1.75.2 and older leave it out.
+        match decode(r#"{"level":"notice","msg":"s","stats":{"checks":5,"listed":16}}"#) {
+            Event::Stats(s) => assert_eq!(s.updated_dirs, None),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -130,7 +130,25 @@ pub fn is_live(info: &LockInfo, alive: bool, command: Option<&str>, boot: Option
             return false;
         }
     }
-    command.is_none_or(|c| c.to_ascii_lowercase().contains("onefolder"))
+    command.is_none_or(|c| {
+        bisync::program_is(c, "onefolder") || own_name().is_some_and(|n| bisync::program_is(c, &n))
+    })
+}
+
+/// The file name this program runs under, without `.exe`: `onefolder`, or
+/// another name when the binary was renamed (the test binary is
+/// `onefolder-<hash>`).
+fn own_name() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let name = if exe
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        exe.file_stem()?
+    } else {
+        exe.file_name()?
+    };
+    name.to_str().map(str::to_string)
 }
 
 /// Whether the lock's process is a live OneFolder run, and whether its
@@ -356,6 +374,11 @@ mod tests {
             "the id was reused by another program"
         );
         assert!(
+            !is_live(&info, true, Some("/Users/me/onefolder/vim"), None),
+            "onefolder only in a folder name"
+        );
+        assert!(is_live(&info, true, Some("onefolder.exe"), None));
+        assert!(
             !is_live(&info, true, Some("onefolder"), Some(started + 60)),
             "taken before the computer started"
         );
@@ -370,7 +393,7 @@ mod tests {
         let path = lock_path(&paths, "documents");
         assert_eq!(lock.path(), path);
         assert_eq!(read(&path).map(|i| i.pid), Some(std::process::id() as i32));
-        // This test process is alive and its name contains "onefolder".
+        // This test process is alive and runs under its own name.
         match acquire(&paths, "documents").await {
             Err(LockError::Busy { pid, .. }) => assert_eq!(pid, std::process::id() as i32),
             other => panic!("expected busy, got {other:?}"),

@@ -846,7 +846,39 @@ pub fn lock_is_live(info: LockInfo, alive: bool, command: Option<&str>, boot: Op
             return false;
         }
     }
-    command.is_none_or(|c| c.to_ascii_lowercase().contains("rclone"))
+    command.is_none_or(|c| program_is(c, "rclone"))
+}
+
+/// Whether a process name, as `process_name` gives it, is the program
+/// `name`: its last path part, not a folder on the way to it, must be
+/// `name` or `name.exe`, in any case. macOS's `ps -o comm=` gives the
+/// program as it was started (`/opt/homebrew/bin/rclone`, a path that may
+/// hold spaces), Linux's `/proc/<pid>/comm` the last part of the path that
+/// was started (a link's own name), cut to 15 characters, and Windows the
+/// file name (`rclone.exe`). A cut name counts when `name` begins with it.
+/// Nix wraps a program in a script that starts the real one, named
+/// `.<name>-wrapped`, so that name counts too (cut on Linux, as
+/// `.rclone-wrapped` or `.onefolder-wrap`).
+pub(crate) fn program_is(command: &str, name: &str) -> bool {
+    program_is_exactly(command, name) || program_is_exactly(command, &format!(".{name}-wrapped"))
+}
+
+/// `program_is` for one name, without Nix's wrapped form.
+fn program_is_exactly(command: &str, name: &str) -> bool {
+    let file = command.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let len = file.len();
+    let stem = if len > 4
+        && file.is_char_boundary(len - 4)
+        && file[len - 4..].eq_ignore_ascii_case(".exe")
+    {
+        &file[..len - 4]
+    } else {
+        file
+    };
+    stem.eq_ignore_ascii_case(name)
+        || (file.len() == 15
+            && name.len() > 15
+            && name.get(..15).is_some_and(|n| n.eq_ignore_ascii_case(file)))
 }
 
 /// The name of a running process: `/proc/<pid>/comm` on Linux, no
@@ -1339,6 +1371,53 @@ mod tests {
     }
 
     #[test]
+    fn rclone_is_told_by_its_file_name() {
+        for name in [
+            "rclone",
+            "/opt/homebrew/bin/rclone",
+            "/opt/homebrew/Cellar/rclone/1.76.0/bin/rclone",
+            "/Users/me/my tools/rclone",
+            "C:\\Tools\\rclone.exe",
+            "RCLONE.EXE",
+            "rclone.exe",
+            " rclone\n",
+        ] {
+            assert!(program_is(name, "rclone"), "{name}");
+        }
+        for name in [
+            "/Users/me/rclone-1.76/target/debug/deps/onefolder-0123abcd",
+            "/Users/me/rclone-backups/vim",
+            "C:\\rclone\\notepad.exe",
+            "vim rclone.conf",
+            "rclone-browser",
+            "rclone.exe.bak",
+            "myrclone",
+            "rclon",
+            "",
+            "/",
+        ] {
+            assert!(!program_is(name, "rclone"), "{name}");
+        }
+        // Nix's wrapped program, and Linux's cut of it.
+        for name in [
+            ".rclone-wrapped",
+            "/nix/store/abc-rclone-1.76.0/bin/.rclone-wrapped",
+            ".RCLONE-WRAPPED.EXE",
+        ] {
+            assert!(program_is(name, "rclone"), "{name}");
+        }
+        assert!(program_is(".onefolder-wrap", "onefolder"));
+        assert!(program_is(".onefolder-wrapped", "onefolder"));
+        assert!(!program_is(".onefolder-wrap", "rclone"));
+        assert!(!program_is(".vim-wrapped", "rclone"));
+        assert!(!program_is("rclone-wrapped", "rclone"));
+        // Linux cuts a name to 15 characters.
+        assert!(program_is("onefolder-01234", "onefolder-0123456789abcdef"));
+        assert!(!program_is("onefolder-98765", "onefolder-0123456789abcdef"));
+        assert!(!program_is("onefolder-0123", "onefolder-0123456789abcdef"));
+    }
+
+    #[test]
     fn lock_liveness_rules() {
         let info = LockInfo {
             pid: 42,
@@ -1362,6 +1441,10 @@ mod tests {
             !lock_is_live(info, true, Some("rclone"), Some(3_000)),
             "renewed before the computer started"
         );
+        assert!(
+            !lock_is_live(info, true, Some("/Users/me/rclone-backups/vim"), None),
+            "rclone only in a folder name"
+        );
         // Unknown name or start time: trust kill(pid, 0).
         assert!(lock_is_live(info, true, None, None));
         assert_eq!(
@@ -1384,7 +1467,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(check_lock(dir.path()).await, Lock::Free);
         let lock = dir.path().join("a..b.lck");
-        // A running process that is not rclone (this test): its id was reused.
+        // A running process that is not rclone (this test, wherever the
+        // checkout is): its id was reused.
         let me = i32::try_from(std::process::id()).unwrap();
         fs::write(&lock, format!(r#"{{"PID":"{me}"}}"#)).unwrap();
         assert_eq!(
