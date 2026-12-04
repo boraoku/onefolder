@@ -61,6 +61,12 @@ windows-sys = { version = "0.61.2", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1.10.1"
 
+# build.rs embeds the version info and manifest in onefolder.exe, on Windows
+# targets only (it needs rc.exe from the Windows SDK there). Without the
+# toml feature it reads nothing from Cargo.toml beyond Cargo's env vars.
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
+
 [dev-dependencies]
 assert_cmd = "2.2.2"
 insta = { version = "1.49.0", features = ["json"] }

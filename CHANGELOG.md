@@ -8,6 +8,12 @@ release notes.
 
 ## Unreleased
 
+### Changed
+
+- The Windows program, `onefolder.exe`, now carries its name, version and
+  publisher details (shown in its Properties and in Task Manager), which
+  helps antivirus software recognise it.
+
 ### Fixed
 
 - With rclone 1.76 or newer, a one-way preview and its summary counted
