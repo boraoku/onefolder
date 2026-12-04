@@ -2,12 +2,12 @@
 source: src/ui/jobs.rs
 expression: value
 ---
-"                                                                                "
-"  Jobs  3 jobs ╭ Jobs keys ─────────────────────────────────────╮               "
-"               │↑↓       move                                   │               "
-"    Several job│g  G     first, last                            │               "
-"               │enter    run the job, or several                │               "
-"  ➤ documents  │p        run some of its destinations           │               "
+"               ╭ Jobs keys ─────────────────────────────────────╮               "
+"  Jobs  3 jobs │↑↓       move                                   │               "
+"               │g  G     first, last                            │               "
+"    Several job│enter    run the job, or several                │               "
+"               │p        run some of its destinations           │               "
+"  ➤ documents  │u        run without questions (warns first)    │               "
 "        → work:│a        add a job                              │               "
 "        → /Volu│e        edit the job                           │ (yesterday)   "
 "    photos     │d        remove the job (asks first)            │               "
@@ -20,5 +20,5 @@ expression: value
 "               │                                                │               "
 "               │any key closes this                             │               "
 "               ╰────────────────────────────────────────────────╯               "
-"  enter run · p partial · a add · e edit · d remove · ? keys · q back           "
+"  enter run · p partial · u unattended · a add · e edit · ? keys · q back       "
 "                                                                                "

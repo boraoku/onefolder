@@ -76,6 +76,8 @@ pub struct ProgressModel {
     pub tick: usize,
     /// Where the batch has got to, on the top line; `None` for one job.
     pub batch: Option<BatchLine>,
+    /// An unattended run: a dim `unattended` after the title.
+    pub unattended: bool,
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -96,6 +98,7 @@ impl ProgressModel {
             notes: Vec::new(),
             tick: 0,
             batch: None,
+            unattended: false,
         }
     }
 
@@ -105,6 +108,7 @@ impl ProgressModel {
         *self = ProgressModel {
             tick: self.tick,
             batch: Some(batch),
+            unattended: self.unattended,
             ..ProgressModel::new(job)
         };
     }
@@ -183,15 +187,24 @@ impl ProgressModel {
     pub fn lines(&self, width: u16) -> Vec<Line<'static>> {
         let width = usize::from(width);
         let stats = self.shown_stats();
-        let mut lines = vec![
-            // `Run records · partial, 2 of 3 destinations` is cut with `…`
-            // on a narrow screen rather than at its edge.
-            Line::from(Span::styled(
-                super::fit_text(&format!("Run {}", self.job), width),
-                theme::style(Tone::Bold),
-            )),
-            Line::default(),
-        ];
+        // `Run records · partial, 2 of 3 destinations` is cut with `…` on
+        // a narrow screen rather than at its edge; an unattended run's dim
+        // word after it keeps its room.
+        const UNATTENDED: &str = "   unattended";
+        let marked = self.unattended && width >= 30;
+        let room = if marked {
+            width.saturating_sub(super::width(UNATTENDED))
+        } else {
+            width
+        };
+        let mut title = vec![Span::styled(
+            super::fit_text(&format!("Run {}", self.job), room),
+            theme::style(Tone::Bold),
+        )];
+        if marked {
+            title.push(Span::styled(UNATTENDED, theme::style(Tone::Dim)));
+        }
+        let mut lines = vec![Line::from(title), Line::default()];
         for (text, tone) in &self.notes {
             lines.push(Line::from(Span::styled(text.clone(), theme::style(*tone))));
         }
@@ -571,13 +584,15 @@ pub struct TuiReporter {
 impl TuiReporter {
     /// Opens the run screen on its own thread. Fails when the terminal
     /// cannot be taken over; the caller then falls back to plain output.
-    pub fn start(job: &str, dry_run: bool) -> Result<TuiReporter> {
+    /// `unattended` marks the title of every job's run screen.
+    pub fn start(job: &str, dry_run: bool, unattended: bool) -> Result<TuiReporter> {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             return Err(anyhow!("the run screen needs a terminal"));
         }
         let (tx, rx) = mpsc::channel::<Msg>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-        let model = ProgressModel::new(job);
+        let mut model = ProgressModel::new(job);
+        model.unattended = unattended;
         let title = format!("Run {job}");
         let thread = std::thread::Builder::new()
             .name("onefolder-run-screen".into())
@@ -1521,5 +1536,37 @@ mod tests {
         let narrow = title(30);
         assert!(crate::ui::width(&narrow) <= 30, "{narrow}");
         assert!(narrow.starts_with("Run records · partial") && narrow.ends_with('…'));
+    }
+
+    /// An unattended run has a dim `unattended` after its title, kept when
+    /// the title is cut, and kept for the next job of a batch.
+    #[test]
+    fn an_unattended_runs_title() {
+        let mut m = ProgressModel::new("documents");
+        m.unattended = true;
+        let title = |m: &ProgressModel, width| {
+            m.lines(width)[0]
+                .spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        assert_eq!(title(&m, 80), "Run documents   unattended");
+        assert_eq!(m.lines(80)[0].spans[1].style, theme::style(Tone::Dim));
+        assert_eq!(title(&m, 30), "Run documents   unattended");
+        let mut long = ProgressModel::new(&crate::ui::partial::title("records", 2, 3));
+        long.unattended = true;
+        let narrow = title(&long, 40);
+        assert!(crate::ui::width(&narrow) <= 40, "{narrow}");
+        assert!(narrow.ends_with("…   unattended"), "{narrow}");
+        // Too narrow for both: the title alone.
+        assert_eq!(title(&m, 20), "Run documents");
+        m.next_job(
+            "photos",
+            BatchLine::new(&["documents".into(), "photos".into()]),
+        );
+        assert_eq!(title(&m, 80), "Run photos   unattended");
+        m.unattended = false;
+        assert_eq!(title(&m, 80), "Run photos");
     }
 }

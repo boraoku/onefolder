@@ -235,7 +235,8 @@ impl Inline for ChooseDestinations {
 // ----------------------------------------------------------- picker
 
 /// `Run which job?` as an inline list that tells Enter ([`Picked::Chosen`])
-/// from `p` on a job with two destinations or more ([`Picked::Partial`]).
+/// from `p` on a job with two destinations or more ([`Picked::Partial`])
+/// and from `u`, run unattended ([`Picked::Unattended`]).
 pub struct RunPicker(pub Picker);
 
 impl Inline for RunPicker {
@@ -252,8 +253,8 @@ impl Inline for RunPicker {
             chosen => Some(chosen),
         })
     }
-    /// The picker's answer line for Enter; none for `p`, which leads to the
-    /// checklist and leaves its own.
+    /// The picker's answer line for Enter; none for `p` and `u`, which
+    /// lead to the checklist or the warning and leave their own.
     fn answer_line(&self, out: &Picked, colour: bool) -> String {
         match out {
             Picked::Chosen(i) => self.0.answer_line(*i, colour),
@@ -487,5 +488,52 @@ mod tests {
         let mut plain = run_picker();
         plain.partial.clear();
         assert_eq!(plain.handle_key(key(KeyCode::Char('p'))), None);
+    }
+
+    #[test]
+    fn u_on_the_run_picker() {
+        let mut picker = run_picker();
+        picker.unattended = true;
+        let mut p = RunPicker(picker);
+        assert_eq!(
+            p.0.lines(false).last().unwrap(),
+            "  ↑↓ j/k move · enter select · p partial · u unattended · esc back"
+        );
+        assert_eq!(
+            p.key(key(KeyCode::Char('u'))),
+            Some(Some(Picked::Unattended(0)))
+        );
+        assert_eq!(p.answer_line(&Picked::Unattended(0), false), "");
+        // On a job with one destination too, and on the several-jobs row.
+        p.key(key(KeyCode::Down));
+        p.key(key(KeyCode::Down));
+        assert_eq!(
+            p.0.lines(false).last().unwrap(),
+            "  ↑↓ j/k move · enter select · u unattended · esc back"
+        );
+        assert_eq!(
+            p.key(key(KeyCode::Char('u'))),
+            Some(Some(Picked::Unattended(2)))
+        );
+        p.key(key(KeyCode::Down));
+        assert_eq!(
+            p.key(key(KeyCode::Char('u'))),
+            Some(Some(Picked::Unattended(3)))
+        );
+        // Narrow: `u unattended` gives way first, then `p partial`.
+        let mut narrow = run_picker();
+        narrow.unattended = true;
+        narrow.width = Some(60);
+        assert_eq!(
+            narrow.lines(false).last().unwrap(),
+            "  ↑↓ j/k move · enter select · p partial · esc back"
+        );
+        narrow.width = Some(50);
+        assert_eq!(
+            narrow.lines(false).last().unwrap(),
+            "  ↑↓ j/k move · enter select · esc back"
+        );
+        // Any other picker ignores u.
+        assert_eq!(run_picker().handle_key(key(KeyCode::Char('u'))), None);
     }
 }

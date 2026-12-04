@@ -17,6 +17,7 @@ pub mod session;
 pub mod status;
 pub mod summary;
 pub mod theme;
+pub mod unattended;
 
 use std::io::IsTerminal;
 

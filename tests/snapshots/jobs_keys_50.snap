@@ -2,12 +2,12 @@
 source: src/ui/jobs.rs
 expression: value
 ---
-"                                                  "
 "╭ Jobs keys ─────────────────────────────────────╮"
 "│↑↓       move                                   │"
 "│g  G     first, last                            │"
 "│enter    run the job, or several                │"
 "│p        run some of its destinations           │"
+"│u        run without questions (warns first)    │"
 "│a        add a job                              │"
 "│e        edit the job                           │"
 "│d        remove the job (asks first)            │"

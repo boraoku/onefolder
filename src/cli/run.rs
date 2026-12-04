@@ -69,6 +69,7 @@ use crate::ui::plain::PlainReporter;
 use crate::ui::progress::TuiReporter;
 use crate::ui::summary::{render_job_summary, DestinationLine};
 use crate::ui::theme;
+use crate::ui::unattended::Warning;
 
 /// The answer to the folder-deletion prompt in two-way runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -132,6 +133,40 @@ pub struct Options {
     pub folder_deletes: Option<FolderDeletes>,
     pub resync: bool,
     pub moves: Option<Moves>,
+    /// An unattended run (`u` on the Jobs list or the job picker, after
+    /// its warning): nothing is asked. Every preview, plan and first merge
+    /// goes ahead, moved files are moved (unless `--moves` says otherwise)
+    /// and a stale lock is removed; a folder deleted here is kept and put
+    /// on hold, a plan that needs confirming skips its destination, and
+    /// the retry with a safety limit lifted is not offered. Unlike `--yes`
+    /// on a terminal, which still asks those.
+    pub unattended: bool,
+}
+
+/// How the questions of one destination's run are answered: `yes` skips
+/// the go-ahead questions, `interactive` says whether anything may be
+/// asked, and the two policies answer the folder prompt and the question
+/// about moved files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answers {
+    pub yes: bool,
+    pub interactive: bool,
+    pub folders: FolderPolicy,
+    pub moves: MovesPolicy,
+}
+
+/// The [`Answers`] for a destination: from the options, whether there is
+/// a terminal, and whether a batch's confirmation was answered `a` (yes to
+/// the rest, which leaves moves to the batch's own policy). An unattended
+/// run answers as a run without a terminal would, with `--yes`.
+pub fn answers(opts: &Options, interactive: bool, yes_rest: bool) -> Answers {
+    let asks = interactive && !opts.unattended;
+    Answers {
+        yes: opts.yes || yes_rest || opts.unattended,
+        interactive: asks,
+        folders: folder_policy(opts.folder_deletes, asks),
+        moves: moves_policy(opts.moves, opts.yes || opts.unattended, asks),
+    }
 }
 
 /// How the folder-deletion prompt is answered: the flag, or else ask on a
@@ -204,6 +239,7 @@ pub async fn run(args: &RunArgs, json: bool, dry_run: bool) -> Result<ExitCode> 
         folder_deletes: args.folder_deletes,
         resync: args.resync,
         moves: args.moves,
+        unattended: false,
     };
     if several {
         let wanted = (!args.all).then_some(jobs);
@@ -217,7 +253,12 @@ pub async fn run(args: &RunArgs, json: bool, dry_run: bool) -> Result<ExitCode> 
 pub enum DestResult {
     Ran(Outcome),
     Skipped,
+    /// The user said no at a question (or stopped the run at one).
     Declined,
+    /// Not run because it needed a yes nobody could give: a two-way plan
+    /// that needs confirming, without a terminal or in an unattended run.
+    /// `declined` in `done`, `skipped` with its reason in the summaries.
+    Unconfirmed,
 }
 
 /// One destination's result, as the closing summary and `done` show it.
@@ -235,7 +276,16 @@ impl DestResult {
         match self {
             DestResult::Ran(o) => o.as_str(),
             DestResult::Skipped => "skipped",
-            DestResult::Declined => "declined",
+            DestResult::Declined | DestResult::Unconfirmed => "declined",
+        }
+    }
+
+    /// The outcome as the closing summaries show it: a destination nobody
+    /// could confirm is `skipped`, with its reason, never `not confirmed`.
+    fn line_word(self) -> &'static str {
+        match self {
+            DestResult::Unconfirmed => "skipped",
+            other => other.word(),
         }
     }
 }
@@ -330,7 +380,7 @@ fn destination_lines(results: &[Ran]) -> Vec<DestinationLine> {
         .map(|r| DestinationLine {
             display: r.display.clone(),
             mode: r.mode,
-            outcome: r.result.word().to_string(),
+            outcome: r.result.line_word().to_string(),
             reason: r.reason.clone(),
         })
         .collect()
@@ -453,7 +503,14 @@ impl Output {
     }
 
     /// The batch is over: its closing summary, or `batch-done`.
-    fn finish_batch(self, dry_run: bool, exit: u8, jobs: &[JobRan], elapsed_ms: u64) -> Result<()> {
+    fn finish_batch(
+        self,
+        dry_run: bool,
+        unattended: bool,
+        exit: u8,
+        jobs: &[JobRan],
+        elapsed_ms: u64,
+    ) -> Result<()> {
         let lines: Vec<JobLine> = jobs
             .iter()
             .map(|j| JobLine {
@@ -469,6 +526,7 @@ impl Output {
             batch::render_closing(
                 &lines,
                 dry_run,
+                unattended,
                 elapsed_ms,
                 colour,
                 crate::ui::terminal_width(),
@@ -561,18 +619,22 @@ pub enum Chosen {
     Partial(String, Vec<String>),
     /// Several jobs, one after another, in config order.
     Several(Vec<String>),
+    /// `u`: these jobs (one, or several one after another, in config
+    /// order) unattended, the warning already answered yes.
+    Unattended(Vec<String>),
 }
 
 /// Asks which job to run, with a picker on the terminal. With two jobs or
 /// more its last row, `Several jobs, one after another…`, asks for all of
 /// them or a choice (ticked as last time); `p` on a job with two
-/// destinations or more asks which of them (unless `partial` is false, as
-/// when `--dest` already names them: `p` is then Enter). `None` when the
-/// user cancels.
-pub async fn pick_job(paths: &Paths, config: &Config, partial: bool) -> Result<Option<Chosen>> {
+/// destinations or more asks which of them (unless `--dest` already
+/// names them: `p` is then Enter); `u` warns, with what the run's `opts`
+/// will do, then runs unattended. `None` when the user cancels.
+pub async fn pick_job(paths: &Paths, config: &Config, opts: &Options) -> Result<Option<Chosen>> {
     let paths = paths.clone();
     let config = config.clone();
-    tokio::task::spawn_blocking(move || choose(&paths, &config, &mut OnTerminal, partial))
+    let opts = opts.clone();
+    tokio::task::spawn_blocking(move || choose(&paths, &config, &mut OnTerminal, &opts))
         .await
         .context("the job picker stopped unexpectedly")?
 }
@@ -605,6 +667,78 @@ pub async fn pick_destinations(
         .context("the job picker stopped unexpectedly")?
 }
 
+/// Shows, on the terminal, the warning before an unattended run of these
+/// jobs (`u` on the Jobs list); true when it was answered `y`. Used by the
+/// Jobs list, with its default options.
+pub async fn confirm_unattended(config: &Config, names: &[String], opts: &Options) -> Result<bool> {
+    let config = config.clone();
+    let names = names.to_vec();
+    let opts = opts.clone();
+    tokio::task::spawn_blocking(move || warn(&config, &names, &opts, &mut OnTerminal))
+        .await
+        .context("the warning stopped unexpectedly")?
+}
+
+/// The warning before an unattended run of `names` (taken in config
+/// order) with these options: true for `y`. Not shown, and true, when
+/// there is nothing it could describe: the jobs have no destination at
+/// all (a job no longer in the file, or one with none), or `--dest` names
+/// an id the job does not have; the run then refuses or skips them as
+/// Enter would, straight away.
+fn warn(config: &Config, names: &[String], opts: &Options, lists: &mut dyn Lists) -> Result<bool> {
+    match warning(config, names, opts) {
+        Some(warning) => lists.warn(warning),
+        None => Ok(true),
+    }
+}
+
+/// The warning for an unattended run of `names` with these options: only
+/// the destinations that will run (`--dest`), and what `--folder-deletes`,
+/// `--moves` and `--dry-run` make of it, from the same answers the run
+/// will use. `None` when there is nothing to describe (see [`warn`]).
+fn warning(config: &Config, names: &[String], opts: &Options) -> Option<Warning> {
+    let jobs: Vec<&Job> = config
+        .jobs
+        .iter()
+        .filter(|j| names.contains(&j.name))
+        .collect();
+    let mut warning = Warning::new(&jobs);
+    if !opts.dest.is_empty() {
+        let known = |id: &String| {
+            jobs.iter()
+                .any(|j| j.destinations.iter().any(|d| d.id() == id.as_str()))
+        };
+        if !opts.dest.iter().all(known) {
+            return None;
+        }
+        warning.destinations = jobs
+            .iter()
+            .flat_map(|j| &j.destinations)
+            .filter(|d| opts.dest.iter().any(|id| id == d.id()))
+            .map(|d| (d.type_name(), d.mode()))
+            .collect();
+    }
+    if warning.destinations.is_empty() {
+        return None;
+    }
+    let quiet = Options {
+        unattended: true,
+        ..opts.clone()
+    };
+    let answers = answers(&quiet, true, false);
+    warning.folders = match answers.folders {
+        FolderPolicy::Answer(answer) => answer,
+        _ => FolderAnswer::Keep,
+    };
+    warning.copy_moves = match (answers.moves, opts.moves) {
+        (MovesPolicy::Answer(MovesAnswer::Copy, _), Some(Moves::Copy)) => Some("--moves copy"),
+        (MovesPolicy::Answer(MovesAnswer::Copy, _), Some(Moves::Ask)) => Some("--moves ask"),
+        _ => None,
+    };
+    warning.dry_run = opts.dry_run;
+    Some(warning)
+}
+
 /// Where the job picker's lists are shown: the terminal, or a script in
 /// tests.
 trait Lists {
@@ -616,6 +750,8 @@ trait Lists {
     fn choose(&mut self, chooser: ChooseJobs) -> Result<Option<Vec<String>>>;
     /// A job's destinations checklist: the ids ticked, `None` for Esc.
     fn choose_destinations(&mut self, chooser: ChooseDestinations) -> Result<Option<Vec<String>>>;
+    /// The warning before an unattended run: true for `y`.
+    fn warn(&mut self, warning: Warning) -> Result<bool>;
 }
 
 /// The lists on the terminal, inline or under the session's page. Ctrl-C
@@ -636,18 +772,25 @@ impl Lists for OnTerminal {
     fn choose_destinations(&mut self, chooser: ChooseDestinations) -> Result<Option<Vec<String>>> {
         show_inline(chooser)
     }
+    fn warn(&mut self, warning: Warning) -> Result<bool> {
+        Ok(show_inline(warning)?.is_some())
+    }
 }
 
 /// The picker, then for several jobs all or some, then the selection
-/// screen; for `p` on a job, its destinations checklist. Esc on each goes
-/// back to the one before. The ticks are saved when the selection starts,
-/// never on the way back.
+/// screen; for `p` on a job, its destinations checklist; for `u`, the
+/// same jobs as Enter would run, then the warning before an unattended
+/// run (no there goes back to the picker). Esc on each goes back to the
+/// one before. The ticks are saved when the selection starts, never on
+/// the way back.
 fn choose(
     paths: &Paths,
     config: &Config,
     lists: &mut dyn Lists,
-    partial: bool,
+    opts: &Options,
 ) -> Result<Option<Chosen>> {
+    // `p` is Enter when `--dest` already names the destinations.
+    let partial = opts.dest.is_empty();
     let names: Vec<String> = config.jobs.iter().map(|j| j.name.clone()).collect();
     let mut picker = Picker::new(
         "Run which job?",
@@ -667,10 +810,28 @@ fn choose(
         .iter()
         .map(|j| partial && j.destinations.len() > 1)
         .collect();
+    picker.unattended = true;
     let mut choices: Option<Vec<JobChoice>> = None;
     loop {
         let i = match lists.pick_job(picker.clone())? {
             None => return Ok(None),
+            Some(Picked::Unattended(i)) => {
+                picker.cursor = i;
+                let jobs = match names.get(i) {
+                    Some(name) => vec![name.clone()],
+                    None => match several(paths, config, lists, &mut choices)? {
+                        Some(Chosen::Several(names)) => names,
+                        Some(Chosen::Job(name)) => vec![name],
+                        // Back from all or some: the picker again.
+                        _ => continue,
+                    },
+                };
+                if warn(config, &jobs, opts, lists)? {
+                    return Ok(Some(Chosen::Unattended(jobs)));
+                }
+                // No to the warning: the picker again, nothing run.
+                continue;
+            }
             Some(Picked::Partial(i)) => {
                 picker.cursor = i;
                 match names.get(i) {
@@ -860,11 +1021,12 @@ pub async fn run_job_ended(
     }
     // The destinations ticked on the checklist `p` opens in the picker.
     let mut picked: Option<Vec<String>> = None;
+    // `u` in the picker: the options of an unattended run.
+    let mut quiet: Option<Options> = None;
     let name =
         match job {
             Some(name) => name.to_string(),
-            // `p` is Enter when `--dest` already names the destinations.
-            None if interactive => match pick_job(paths, config, opts.dest.is_empty()).await? {
+            None if interactive => match pick_job(paths, config, opts).await? {
                 Some(Chosen::Job(name)) => name,
                 Some(Chosen::Partial(name, ids)) => {
                     picked = Some(ids);
@@ -872,6 +1034,22 @@ pub async fn run_job_ended(
                 }
                 Some(Chosen::Several(names)) => {
                     return run_batch_ended(paths, rclone, Some(names), opts, ended).await
+                }
+                Some(Chosen::Unattended(names)) => {
+                    let unattended = Options {
+                        unattended: true,
+                        ..opts.clone()
+                    };
+                    match <[String; 1]>::try_from(names) {
+                        Ok([one]) => {
+                            quiet = Some(unattended);
+                            one
+                        }
+                        Err(names) => {
+                            return run_batch_ended(paths, rclone, Some(names), &unattended, ended)
+                                .await
+                        }
+                    }
                 }
                 None => return Ok(ExitCode::SUCCESS),
             },
@@ -882,6 +1060,7 @@ pub async fn run_job_ended(
                 "Name the job to run, such as: onefolder run documents (see onefolder jobs list)",
             )),
         };
+    let opts = quiet.as_ref().unwrap_or(opts);
     let Some(job) = config.job(&name) else {
         return Ok(refuse(
             &name,
@@ -986,7 +1165,7 @@ pub async fn run_job_ended(
         }
         Output::Json(r)
     } else if interactive {
-        match TuiReporter::start(&title, opts.dry_run) {
+        match TuiReporter::start(&title, opts.dry_run, opts.unattended) {
             Ok(screen) => Output::Screen(Box::new(screen)),
             // Inside the interactive session plain text would land on the
             // alternate screen in raw mode: say why instead.
@@ -1055,17 +1234,19 @@ async fn run_destinations(
     let mut results: Vec<Ran> = Vec::new();
     let of = destinations.len();
     for (i, dest) in destinations.into_iter().enumerate() {
+        let answers = answers(opts, interactive, *yes_rest);
         let run = oneway::Run {
             rclone: turn.rclone,
             paths: turn.paths,
             accounts: &turn.config.accounts,
             job,
             dry_run: opts.dry_run,
-            yes: opts.yes || *yes_rest,
-            interactive,
-            folders: folder_policy(opts.folder_deletes, interactive),
+            yes: answers.yes,
+            interactive: answers.interactive,
+            unattended: opts.unattended,
+            folders: answers.folders,
             resync: opts.resync,
-            moves: moves_policy(opts.moves, opts.yes, interactive),
+            moves: answers.moves,
         };
         let info = DestinationInfo {
             job: job.name.clone(),
@@ -1098,7 +1279,20 @@ async fn run_destinations(
         };
         (ran.result, ran.reason) = match ended {
             Ended::Finished(summary) => (DestResult::Ran(summary.outcome), reason_of(&summary)),
-            Ended::Declined => (DestResult::Declined, Some("not confirmed".to_string())),
+            // "not confirmed" when the user said no; otherwise the reason
+            // the destination was not run, as `destination_skipped` gave it.
+            Ended::Declined { reason, asked } => (
+                if asked {
+                    DestResult::Declined
+                } else {
+                    DestResult::Unconfirmed
+                },
+                Some(if reason.starts_with("not confirmed") {
+                    "not confirmed".to_string()
+                } else {
+                    reason
+                }),
+            ),
         };
         *yes_rest |= output.reporter().yes_to_rest();
         results.push(ran);
@@ -1190,7 +1384,7 @@ pub async fn run_batch_ended(
     let mut output = if opts.json {
         Output::Json(JsonReporter::stdout(first))
     } else if interactive {
-        match TuiReporter::start(first, opts.dry_run) {
+        match TuiReporter::start(first, opts.dry_run, opts.unattended) {
             Ok(screen) => Output::Screen(Box::new(screen)),
             Err(e) if crate::ui::session::is_open() => return Err(e),
             Err(_) => Output::Plain(PlainReporter::stdout(first)),
@@ -1308,7 +1502,7 @@ pub async fn run_batch_ended(
 
     let exit = batch_exit_code(&done);
     let elapsed = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
-    output.finish_batch(opts.dry_run, exit, &done, elapsed)?;
+    output.finish_batch(opts.dry_run, opts.unattended, exit, &done, elapsed)?;
     *ended = RunEnd::Ran(
         done.iter()
             .map(|j| (j.end.clone(), j.results.iter().map(|r| r.result).collect()))
@@ -1354,6 +1548,93 @@ mod tests {
         assert_eq!(
             folder_policy(Some(Keep), true),
             FolderPolicy::Answer(FolderAnswer::Keep)
+        );
+    }
+
+    /// `--yes` on a terminal still asks the folder prompt and leaves the
+    /// safety questions to the terminal; an unattended run asks nothing:
+    /// it goes ahead, keeps deleted folders, moves moved files unless
+    /// `--moves` says otherwise. A batch's yes to the rest skips the
+    /// go-aheads and leaves moves to the batch's own policy.
+    #[test]
+    fn how_a_destinations_questions_are_answered() {
+        let ask_moves = MovesPolicy::Ask;
+        let default_move = MovesPolicy::Answer(MovesAnswer::Move, DecidedBy::Default);
+        let plain = Options::default();
+        assert_eq!(
+            answers(&plain, true, false),
+            Answers {
+                yes: false,
+                interactive: true,
+                folders: FolderPolicy::Ask,
+                moves: ask_moves,
+            }
+        );
+        let yes = Options {
+            yes: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            answers(&yes, true, false),
+            Answers {
+                yes: true,
+                interactive: true,
+                folders: FolderPolicy::Ask,
+                moves: default_move,
+            }
+        );
+        // Yes to the rest of a batch: the moved-files question still asks.
+        assert_eq!(
+            answers(&plain, true, true),
+            Answers {
+                yes: true,
+                interactive: true,
+                folders: FolderPolicy::Ask,
+                moves: ask_moves,
+            }
+        );
+        let unattended = Options {
+            unattended: true,
+            ..Options::default()
+        };
+        let quiet = Answers {
+            yes: true,
+            interactive: false,
+            folders: FolderPolicy::DefaultKeep,
+            moves: default_move,
+        };
+        assert_eq!(answers(&unattended, true, false), quiet);
+        assert_eq!(answers(&unattended, false, false), quiet);
+        assert_eq!(answers(&unattended, true, true), quiet);
+        // An explicit flag still says how.
+        let flags = Options {
+            unattended: true,
+            folder_deletes: Some(FolderDeletes::Delete),
+            moves: Some(Moves::Copy),
+            ..Options::default()
+        };
+        assert_eq!(
+            answers(&flags, true, false),
+            Answers {
+                folders: FolderPolicy::Answer(FolderAnswer::Delete),
+                moves: MovesPolicy::Answer(MovesAnswer::Copy, DecidedBy::Flag),
+                ..quiet
+            }
+        );
+        // `--moves ask` cannot ask: the files are copied again, never moved
+        // without a yes. `--folder-deletes ask` keeps.
+        let ask = Options {
+            unattended: true,
+            folder_deletes: Some(FolderDeletes::Ask),
+            moves: Some(Moves::Ask),
+            ..Options::default()
+        };
+        assert_eq!(
+            answers(&ask, true, false),
+            Answers {
+                moves: MovesPolicy::Answer(MovesAnswer::Copy, DecidedBy::NotAsked),
+                ..quiet
+            }
         );
     }
 
@@ -1524,13 +1805,19 @@ mod tests {
     enum Step {
         Pick(Option<usize>),
         Partial(usize),
+        /// `u` on a picker row.
+        Unattended(usize),
         Tick(Option<Vec<&'static str>>),
+        /// The warning before an unattended run: `y` or not.
+        Warn(bool),
     }
 
     struct Scripted {
         steps: Vec<Step>,
         /// The ticks each selection screen started with.
         seen: Vec<Vec<bool>>,
+        /// The jobs each warning was for.
+        warned: Vec<Vec<String>>,
     }
 
     impl Scripted {
@@ -1538,6 +1825,7 @@ mod tests {
             Scripted {
                 steps,
                 seen: vec![],
+                warned: vec![],
             }
         }
 
@@ -1560,7 +1848,8 @@ mod tests {
             match self.steps.remove(0) {
                 Step::Pick(i) => Ok(i.map(Picked::Chosen)),
                 Step::Partial(i) => Ok(Some(Picked::Partial(i))),
-                Step::Tick(_) => panic!("the job picker, not the selection screen"),
+                Step::Unattended(i) => Ok(Some(Picked::Unattended(i))),
+                _ => panic!("the job picker, not a selection screen or the warning"),
             }
         }
         fn choose(&mut self, chooser: ChooseJobs) -> Result<Option<Vec<String>>> {
@@ -1573,6 +1862,13 @@ mod tests {
         ) -> Result<Option<Vec<String>>> {
             self.seen.push(chooser.ticked.clone());
             Ok(self.ticks())
+        }
+        fn warn(&mut self, warning: Warning) -> Result<bool> {
+            self.warned.push(warning.jobs.clone());
+            match self.steps.remove(0) {
+                Step::Warn(yes) => Ok(yes),
+                _ => panic!("the warning, not a list"),
+            }
         }
     }
 
@@ -1610,6 +1906,7 @@ mod tests {
         let mut lists = Scripted {
             steps: vec![Pick(None)],
             seen: vec![],
+            warned: vec![],
         };
         assert_eq!(
             several(&paths, &config, &mut lists, &mut None).unwrap(),
@@ -1618,6 +1915,7 @@ mod tests {
         let mut lists = Scripted {
             steps: vec![Pick(Some(0))],
             seen: vec![],
+            warned: vec![],
         };
         assert_eq!(
             several(&paths, &config, &mut lists, &mut None).unwrap(),
@@ -1631,6 +1929,7 @@ mod tests {
         let mut lists = Scripted {
             steps: vec![Pick(Some(1)), Tick(None), Pick(None)],
             seen: vec![],
+            warned: vec![],
         };
         assert_eq!(
             several(&paths, &config, &mut lists, &mut None).unwrap(),
@@ -1639,6 +1938,7 @@ mod tests {
         let mut lists = Scripted {
             steps: vec![Pick(Some(1)), Tick(Some(vec!["records", "photos"]))],
             seen: vec![],
+            warned: vec![],
         };
         assert_eq!(
             several(&paths, &config, &mut lists, &mut None).unwrap(),
@@ -1655,24 +1955,30 @@ mod tests {
         let mut lists = Scripted {
             steps: vec![Pick(Some(1))],
             seen: vec![],
+            warned: vec![],
         };
         assert_eq!(
-            choose(&paths, &config, &mut lists, true).unwrap(),
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
             Some(Chosen::Job("records".into()))
         );
         // Several, Esc back to the list, Esc again leaves.
         let mut lists = Scripted {
             steps: vec![Pick(Some(3)), Pick(None), Pick(None)],
             seen: vec![],
+            warned: vec![],
         };
-        assert_eq!(choose(&paths, &config, &mut lists, true).unwrap(), None);
+        assert_eq!(
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
+            None
+        );
         // Several, all.
         let mut lists = Scripted {
             steps: vec![Pick(Some(3)), Pick(Some(0))],
             seen: vec![],
+            warned: vec![],
         };
         assert_eq!(
-            choose(&paths, &config, &mut lists, true).unwrap(),
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
             Some(Chosen::Several(vec![
                 "documents".into(),
                 "records".into(),
@@ -1690,9 +1996,10 @@ mod tests {
                 Tick(Some(vec!["documents", "photos"])),
             ],
             seen: vec![],
+            warned: vec![],
         };
         assert_eq!(
-            choose(&paths, &config, &mut lists, true).unwrap(),
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
             Some(Chosen::Several(vec!["documents".into(), "photos".into()]))
         );
         assert_eq!(lists.seen, [[true, true, true], [true, true, true]]);
@@ -1707,17 +2014,22 @@ mod tests {
                 Pick(None),
             ],
             seen: vec![],
+            warned: vec![],
         };
-        assert_eq!(choose(&paths, &config, &mut lists, true).unwrap(), None);
+        assert_eq!(
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
+            None
+        );
         assert_eq!(lists.seen, [[true, false, true]]);
         assert_eq!(unticked(), ["records"]);
         // A single tick is a run of that job alone.
         let mut lists = Scripted {
             steps: vec![Pick(Some(3)), Pick(Some(1)), Tick(Some(vec!["photos"]))],
             seen: vec![],
+            warned: vec![],
         };
         assert_eq!(
-            choose(&paths, &config, &mut lists, true).unwrap(),
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
             Some(Chosen::Job("photos".into()))
         );
         assert_eq!(unticked(), ["documents", "records"]);
@@ -1766,7 +2078,7 @@ mod tests {
         // p, then two of three: a partial run, its ticks saved on Enter.
         let mut lists = Scripted::new(vec![Partial(1), Tick(Some(vec!["d-0002", "d-0004"]))]);
         assert_eq!(
-            choose(&paths, &config, &mut lists, true).unwrap(),
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
             Some(Chosen::Partial(
                 "records".into(),
                 vec!["d-0002".into(), "d-0004".into()]
@@ -1777,13 +2089,16 @@ mod tests {
         // Next time the ticks start there; Esc goes back to the picker and
         // saves nothing.
         let mut lists = Scripted::new(vec![Partial(1), Tick(None), Pick(None)]);
-        assert_eq!(choose(&paths, &config, &mut lists, true).unwrap(), None);
+        assert_eq!(
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
+            None
+        );
         assert_eq!(lists.seen, [[true, false, true]]);
         assert_eq!(unticked(), Some(vec!["d-0003".to_string()]));
         // Back from the checklist, Enter on the job runs all of it.
         let mut lists = Scripted::new(vec![Partial(1), Tick(None), Pick(Some(1))]);
         assert_eq!(
-            choose(&paths, &config, &mut lists, true).unwrap(),
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
             Some(Chosen::Job("records".into()))
         );
         // All ticked is the whole job, and forgets the ticks.
@@ -1792,7 +2107,7 @@ mod tests {
             Tick(Some(vec!["d-0002", "d-0003", "d-0004"])),
         ]);
         assert_eq!(
-            choose(&paths, &config, &mut lists, true).unwrap(),
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
             Some(Chosen::Job("records".into()))
         );
         assert_eq!(unticked(), None);
@@ -1804,7 +2119,7 @@ mod tests {
         .unwrap();
         let mut lists = Scripted::new(vec![Partial(1), Tick(Some(vec!["d-0003"]))]);
         assert_eq!(
-            choose(&paths, &config, &mut lists, true).unwrap(),
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
             Some(Chosen::Partial("records".into(), vec!["d-0003".into()]))
         );
         assert_eq!(lists.seen, [[true, true, false]]);
@@ -1845,14 +2160,142 @@ mod tests {
             ) -> Result<Option<Vec<String>>> {
                 unreachable!()
             }
+            fn warn(&mut self, _: Warning) -> Result<bool> {
+                unreachable!()
+            }
         }
         let (_dir, paths, config) = records();
         let mut seen = Seen(vec![]);
-        choose(&paths, &config, &mut seen, true).unwrap();
+        choose(&paths, &config, &mut seen, &Options::default()).unwrap();
         assert_eq!(seen.0, [false, true]);
         // With --dest, p is Enter everywhere.
-        choose(&paths, &config, &mut seen, false).unwrap();
+        choose(
+            &paths,
+            &config,
+            &mut seen,
+            &Options {
+                dest: vec!["d-0002".into()],
+                ..Options::default()
+            },
+        )
+        .unwrap();
         assert_eq!(seen.0, [false, false]);
+    }
+
+    /// `u` on the job picker: the warning for that job, or for the jobs
+    /// all or some chooses on the several-jobs row; no there goes back to
+    /// the picker with nothing run.
+    #[test]
+    fn u_on_the_job_picker_warns_then_runs_unattended() {
+        use Step::*;
+        let (_dir, paths, config) = three_jobs();
+        let mut lists = Scripted::new(vec![Unattended(1), Warn(true)]);
+        assert_eq!(
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
+            Some(Chosen::Unattended(vec!["records".into()]))
+        );
+        assert_eq!(lists.warned, [["records"]]);
+        // No to the warning: the picker again; Esc leaves.
+        let mut lists = Scripted::new(vec![Unattended(1), Warn(false), Pick(None)]);
+        assert_eq!(
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
+            None
+        );
+        // No, then Enter on the job: an ordinary run.
+        let mut lists = Scripted::new(vec![Unattended(0), Warn(false), Pick(Some(0))]);
+        assert_eq!(
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
+            Some(Chosen::Job("documents".into()))
+        );
+        // The several-jobs row: all, then the warning for all three.
+        let mut lists = Scripted::new(vec![Unattended(3), Pick(Some(0)), Warn(true)]);
+        assert_eq!(
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
+            Some(Chosen::Unattended(vec![
+                "documents".into(),
+                "records".into(),
+                "photos".into()
+            ]))
+        );
+        assert_eq!(lists.warned, [["documents", "records", "photos"]]);
+        // Choose two of them.
+        let mut lists = Scripted::new(vec![
+            Unattended(3),
+            Pick(Some(1)),
+            Tick(Some(vec!["documents", "photos"])),
+            Warn(true),
+        ]);
+        assert_eq!(
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
+            Some(Chosen::Unattended(vec![
+                "documents".into(),
+                "photos".into()
+            ]))
+        );
+        // Back from all or some: the picker, with no warning.
+        let mut lists = Scripted::new(vec![Unattended(3), Pick(None), Pick(None)]);
+        assert_eq!(
+            choose(&paths, &config, &mut lists, &Options::default()).unwrap(),
+            None
+        );
+        assert!(lists.warned.is_empty());
+        // A job with no destinations needs no warning: the run refuses it.
+        let mut empty = config.clone();
+        empty.jobs[0].destinations.clear();
+        let mut lists = Scripted::new(vec![Unattended(0)]);
+        assert_eq!(
+            choose(&paths, &empty, &mut lists, &Options::default()).unwrap(),
+            Some(Chosen::Unattended(vec!["documents".into()]))
+        );
+        assert!(lists.warned.is_empty());
+    }
+
+    /// The warning describes the run as its options make it: only the
+    /// `--dest` destinations, the folder answer of `--folder-deletes`, moves
+    /// copied again with `--moves copy` or `ask`, a dry run; no warning
+    /// when `--dest` names an id the job does not have.
+    #[test]
+    fn the_warning_follows_the_runs_options() {
+        let (_dir, _paths, config) = records();
+        let names = vec!["records".to_string()];
+        let plain = warning(&config, &names, &Options::default()).unwrap();
+        assert_eq!(plain.destinations.len(), 3);
+        assert_eq!(plain.folders, FolderAnswer::Keep);
+        assert_eq!(plain.copy_moves, None);
+        assert!(!plain.dry_run);
+        let opts = Options {
+            dest: vec!["d-0003".into()],
+            folder_deletes: Some(FolderDeletes::Delete),
+            moves: Some(Moves::Copy),
+            dry_run: true,
+            ..Options::default()
+        };
+        let w = warning(&config, &names, &opts).unwrap();
+        assert_eq!(w.destinations, [("local", Mode::OneWay)]);
+        assert_eq!(w.folders, FolderAnswer::Delete);
+        assert_eq!(w.copy_moves, Some("--moves copy"));
+        assert!(w.dry_run);
+        let ask = Options {
+            folder_deletes: Some(FolderDeletes::Ask),
+            moves: Some(Moves::Ask),
+            ..Options::default()
+        };
+        let w = warning(&config, &names, &ask).unwrap();
+        assert_eq!(w.folders, FolderAnswer::Keep);
+        assert_eq!(w.copy_moves, Some("--moves ask"));
+        let restore = Options {
+            folder_deletes: Some(FolderDeletes::Restore),
+            moves: Some(Moves::Move),
+            ..Options::default()
+        };
+        let w = warning(&config, &names, &restore).unwrap();
+        assert_eq!(w.folders, FolderAnswer::Restore);
+        assert_eq!(w.copy_moves, None);
+        let unknown = Options {
+            dest: vec!["d-0003".into(), "d-nope".into()],
+            ..Options::default()
+        };
+        assert!(warning(&config, &names, &unknown).is_none());
     }
 
     /// A partial run's closing summary keeps the destinations left out in

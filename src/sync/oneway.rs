@@ -241,8 +241,13 @@ pub struct Run<'a> {
     pub dry_run: bool,
     /// Skip the preview confirmation.
     pub yes: bool,
-    /// Questions can be asked (a terminal, not `--json`).
+    /// Questions can be asked (a terminal, not `--json`, and not an
+    /// unattended run).
     pub interactive: bool,
+    /// An unattended run (`u` on the Jobs list or the job picker): nothing
+    /// is asked, and what needs the user (a plan that needs confirming) is
+    /// skipped with a reason that points at an ordinary run.
+    pub unattended: bool,
     /// Two-way: how the folder-deletion prompt is answered.
     pub folders: FolderPolicy,
     /// Two-way: start with a resync (`--resync`).
@@ -256,8 +261,21 @@ pub struct Run<'a> {
 pub enum Ended {
     /// It ran, or failed trying; the summary says which.
     Finished(Box<Summary>),
-    /// The user said no to the preview. Nothing was copied or recorded.
-    Declined,
+    /// Not run: nothing was copied or recorded. `reason` is what
+    /// `destination_skipped` said; `asked` is true when the user answered
+    /// a question with no (or stopped the run at one), false when it
+    /// needed a yes nobody could give (no terminal, or an unattended run).
+    Declined { reason: String, asked: bool },
+}
+
+impl Ended {
+    /// Declined at a question, with what `destination_skipped` said.
+    pub fn declined(reason: &str) -> Ended {
+        Ended::Declined {
+            reason: reason.to_string(),
+            asked: true,
+        }
+    }
 }
 
 /// Where rclone copies to.
@@ -663,7 +681,7 @@ pub async fn run_destination(
             "not confirmed, nothing copied"
         };
         reporter.destination_skipped(info, reason);
-        Ended::Declined
+        Ended::declined(reason)
     };
     if !preview.moves.is_empty() && run.moves == MovesPolicy::Ask {
         let answer = interrupts.unguarded(|| reporter.confirm(&Question::Moves(&preview)));
@@ -1614,6 +1632,7 @@ mod tests {
             dry_run: false,
             yes: false,
             interactive: false,
+            unattended: false,
             folders: FolderPolicy::DefaultKeep,
             resync: false,
             moves: MovesPolicy::default(),
@@ -1636,7 +1655,12 @@ mod tests {
             ..Scripted::default()
         };
         let ended = run_destination(&run, &dest, &info, &mut r, &mut guard).await;
-        assert_eq!(ended, Ended::Declined, "{:#?}", r.log);
+        assert_eq!(
+            ended,
+            Ended::declined("not confirmed, nothing copied"),
+            "{:#?}",
+            r.log
+        );
         assert!(!dst.join("a.txt").exists());
         assert!(
             !paths.state_file().exists(),
@@ -1745,6 +1769,7 @@ mod tests {
             dry_run: false,
             yes: false,
             interactive: true,
+            unattended: false,
             folders: FolderPolicy::DefaultKeep,
             resync: false,
             moves: MovesPolicy::Ask,
@@ -1900,6 +1925,7 @@ mod tests {
             dry_run: false,
             yes: true,
             interactive: false,
+            unattended: false,
             folders: FolderPolicy::DefaultKeep,
             resync: false,
             moves: MovesPolicy::default(),

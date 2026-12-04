@@ -56,6 +56,24 @@ pub fn place(destination_type: &str) -> &'static str {
     }
 }
 
+/// Whether a stale bisync lock is removed: at once with `--yes`, in an
+/// unattended run and after a batch's yes to the rest (all set `yes`);
+/// otherwise asked on a terminal (`ask`), and left in place without one.
+pub(super) fn remove_stale_lock(yes: bool, interactive: bool, ask: impl FnOnce() -> bool) -> bool {
+    yes || (interactive && ask())
+}
+
+/// Why a plan that needs confirming was not run where nobody could
+/// confirm it: without a terminal it points at a run on one, in an
+/// unattended run at an ordinary run of the job (Enter).
+pub(super) fn needs_confirming_reason(what: &str, job: &str, unattended: bool) -> String {
+    if unattended {
+        format!("not run: {what}, which needs confirming (run {job} with Enter)")
+    } else {
+        format!("not run: {what}, which needs confirming on a terminal (onefolder run {job})")
+    }
+}
+
 /// How sending a file to the destination is said: uploaded to OneDrive,
 /// copied to a drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,13 +402,11 @@ pub async fn run_destination(
         }
         Lock::Stale { pid, path } => {
             let shown = tilde(&path);
-            let remove = if run.interactive {
+            let remove = remove_stale_lock(run.yes, run.interactive, || {
                 interrupts
                     .unguarded(|| reporter.confirm(&Question::StaleLock { pid, path: &shown }))
                     == Answer::Yes
-            } else {
-                run.yes
-            };
+            });
             if !remove {
                 let message = format!(
                     "A stale lock is in the way\n  Process {pid} left {shown}, and no rclone \
@@ -594,7 +610,7 @@ pub async fn run_destination(
         );
         super::reporter::request_stop();
         reporter.destination_skipped(info, "not run, the run was stopped");
-        return Ended::Declined;
+        return Ended::declined("not run, the run was stopped");
     }
     let decisions: Vec<FolderDecision> = deleted
         .into_iter()
@@ -651,13 +667,13 @@ pub async fn run_destination(
                     )
                 }
             };
-            let reason = format!(
-                "not run: {what}, which needs confirming on a terminal (onefolder run {})",
-                run.job.name
-            );
+            let reason = needs_confirming_reason(&what, &run.job.name, run.unattended);
             note(&mut flow.log, "declined", &reason);
             reporter.destination_skipped(info, &reason);
-            return Ended::Declined;
+            return Ended::Declined {
+                reason,
+                asked: false,
+            };
         }
         if interrupts.unguarded(|| reporter.confirm(&Question::Plan(&plan))) == Answer::No {
             return declined(&mut flow, reporter, interrupts);
@@ -986,7 +1002,7 @@ fn declined(flow: &mut Flow, reporter: &mut dyn Reporter, interrupts: &Interrupt
         "not confirmed, nothing synced"
     };
     reporter.destination_skipped(flow.info, reason);
-    Ended::Declined
+    Ended::declined(reason)
 }
 
 /// The summary of a dry run: what would happen.
@@ -1252,7 +1268,7 @@ async fn resync(
             "not confirmed, nothing synced"
         };
         reporter.destination_skipped(flow.info, why);
-        return Ended::Declined;
+        return Ended::declined(why);
     }
     if interrupts.interrupted() {
         return flow.cancelled(0, reporter);

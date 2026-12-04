@@ -13,7 +13,7 @@ src/
 │   ├── mod.rs           the Cli and Command enums, global --json/--dry-run, the no-args menu, version
 │   ├── accounts.rs      accounts list / add / remove / test / reconnect
 │   ├── jobs.rs          jobs list / add / edit / remove / release, from the form or from flags
-│   ├── run.rs           run [job…] --all --dest… --yes --folder-deletes --resync --moves; the job picker (p: some destinations), the batch runner, partial runs, output choice and exit codes
+│   ├── run.rs           run [job…] --all --dest… --yes --folder-deletes --resync --moves; the job picker (p: some destinations, u: without questions), the batch runner, partial and unattended runs (`answers`), output choice and exit codes
 │   ├── status.rs        status [job]: last runs, holds, drives and remotes, no network calls
 │   ├── doctor.rs        doctor: rclone, config, accounts, jobs, drives, data files; --prune-logs
 │   └── completion.rs    completion bash|zsh|fish through clap_complete
@@ -66,7 +66,8 @@ src/
 │   ├── accounts.rs      accounts list (printed and interactive, with `/` filter), test results, prompts, the inline Picker
 │   ├── batch.rs         several jobs: all or some, the selection screen, the batch line, the closing summary
 │   ├── partial.rs       some of a job's destinations: the Choose destinations checklist, the job picker that tells p from Enter
-│   ├── jobs.rs          the jobs list, printed and interactive (with `/` filter, j/k reorder, p partial, the several-jobs row)
+│   ├── jobs.rs          the jobs list, printed and interactive (with `/` filter, j/k reorder, p partial, u unattended, the several-jobs row)
+│   ├── unattended.rs    the warning before a run without questions (`u`), its lines fitted to the run's destinations
 │   ├── status.rs        the text of `onefolder status`
 │   ├── progress.rs      the run screen and TuiReporter
 │   ├── prompt.rs        one-way preview, two-way plan, merge offer, questions, folder prompt, whole-list view

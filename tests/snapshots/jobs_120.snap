@@ -16,5 +16,5 @@ expression: value
 "                                                                                                                        "
 "  Remove job photos? Files and run logs are left where they are. y remove · any other key keeps it                      "
 "                                                                                                                        "
-"  enter run · a add · e edit · d remove · j/k move · / filter · ? keys · q back                                         "
+"  enter run · u unattended · a add · e edit · d remove · j/k move · / filter · ? keys · q back                          "
 "                                                                                                                        "

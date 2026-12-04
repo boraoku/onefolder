@@ -222,12 +222,15 @@ pub fn render_keys(frame: &mut Frame, title: &str, keys: &[(&str, &str)]) {
     let width = u16::try_from(key_w + text_w + 4)
         .unwrap_or(u16::MAX)
         .min(full.width);
-    let height = u16::try_from(keys.len() + 4)
-        .unwrap_or(u16::MAX)
-        .min(full.height);
+    // The screen's own keys line (one row above the bottom margin) stays
+    // clear: the box is centred, then moved up (and, on a very short
+    // terminal, cut) so it ends above that row.
+    let room = full.height.saturating_sub(2).max(1);
+    let height = u16::try_from(keys.len() + 4).unwrap_or(u16::MAX).min(room);
+    let y = ((full.height - height) / 2).min(room - height);
     let area = Rect {
         x: full.x + (full.width - width) / 2,
-        y: full.y + (full.height - height) / 2,
+        y: full.y + y,
         width,
         height,
     };

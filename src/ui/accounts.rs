@@ -364,6 +364,9 @@ pub struct Picker {
     /// for every other picker, where `p` does nothing; on an item not
     /// marked, `p` chooses it as Enter does.
     pub partial: Vec<bool>,
+    /// `u` runs the row under the cursor (a job, or the extra row's
+    /// several jobs) unattended: `Run which job?` only.
+    pub unattended: bool,
     pub cursor: usize,
     /// The terminal's width: every line is fitted to it, so the inline
     /// redraw (which counts lines) never meets a wrapped one.
@@ -376,6 +379,8 @@ pub enum Picked {
     Chosen(usize),
     /// `p` on an item marked in [`Picker::partial`].
     Partial(usize),
+    /// `u` on a row of a picker with [`Picker::unattended`] set.
+    Unattended(usize),
     Cancelled,
 }
 
@@ -388,6 +393,7 @@ impl Picker {
             note: None,
             esc: "cancel",
             partial: Vec::new(),
+            unattended: false,
             cursor: 0,
             width: None,
         }
@@ -420,6 +426,9 @@ impl Picker {
             // the extra row.
             KeyCode::Char('p') if !self.partial.is_empty() && self.cursor < self.items.len() => {
                 Some(Picked::Chosen(self.cursor))
+            }
+            KeyCode::Char('u') if self.unattended && self.rows() > 0 => {
+                Some(Picked::Unattended(self.cursor))
             }
             KeyCode::Esc | KeyCode::Char('q') => Some(Picked::Cancelled),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -497,9 +506,9 @@ impl Picker {
         if self.note.is_some() {
             lines.push(Vec::new());
         }
-        let keys = |partial: bool| {
+        let keys = |partial: bool, unattended: bool| {
             format!(
-                "{}{} j/k move {dot} enter select {dot} {}esc {}",
+                "{}{} j/k move {dot} enter select {dot} {}{}esc {}",
                 theme::UP,
                 theme::DOWN,
                 if partial {
@@ -507,14 +516,24 @@ impl Picker {
                 } else {
                     String::new()
                 },
+                if unattended {
+                    format!("u unattended {} ", theme::DOT)
+                } else {
+                    String::new()
+                },
                 self.esc,
                 dot = theme::DOT
             )
         };
-        // `p partial` gives way first, so `esc` keeps its word.
-        let mut text = keys(self.on_partial());
-        if line_max.is_some_and(|m| super::width(&text) > m) {
-            text = keys(false);
+        // `u unattended` gives way first, then `p partial`, so `esc` keeps
+        // its word.
+        let too_wide = |text: &str| line_max.is_some_and(|m| super::width(text) > m);
+        let mut text = keys(self.on_partial(), self.unattended && self.rows() > 0);
+        if too_wide(&text) {
+            text = keys(self.on_partial(), false);
+        }
+        if too_wide(&text) {
+            text = keys(false, false);
         }
         lines.push(vec![
             s("  ", Tone::Plain),
@@ -584,7 +603,7 @@ impl Inline for Picker {
     }
     fn key(&mut self, key: KeyEvent) -> Option<Option<usize>> {
         self.handle_key(key).map(|p| match p {
-            Picked::Chosen(i) | Picked::Partial(i) => Some(i),
+            Picked::Chosen(i) | Picked::Partial(i) | Picked::Unattended(i) => Some(i),
             Picked::Cancelled => None,
         })
     }

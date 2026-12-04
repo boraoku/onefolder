@@ -5389,3 +5389,370 @@ fn a_job_moved_on_the_jobs_list_changes_the_batch_order() {
     order.dedup();
     assert_eq!(order, ["photos", "documents"]);
 }
+
+/// Waits until `want` has been printed at least `times` times.
+fn wait_printed_times(p: &Pty, want: &str, times: usize) {
+    while p.text().matches(want).count() < times {
+        assert!(
+            Instant::now() < p.deadline,
+            "never printed {want:?} {times} times"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// None of the questions a run can ask was asked.
+fn asked_nothing(all: &str) {
+    for question in [
+        "Continue?",
+        "Move them on",
+        "Merge both sides now?",
+        "Remove it and carry on?",
+        "Go ahead, with those deletions?",
+        "Go ahead, copying every changed file?",
+        "lifted?",
+        "Delete, keep or restore",
+    ] {
+        assert!(!all.contains(question), "asked {question:?}: {all}");
+    }
+}
+
+/// `u` on the Jobs list (`onefolder jobs`): the warning, `n` goes back
+/// with nothing run; `u` and `y` then run every destination with no
+/// question: the one-way preview goes ahead and the moved file is moved,
+/// the first two-way sync merges, and a stale bisync lock is removed.
+#[test]
+fn u_on_the_jobs_list_runs_a_job_without_questions() {
+    if !enabled() {
+        return;
+    }
+    let w = World::new();
+    w.config(
+        &(w.local_destination(LOCAL, &w.path("dst"))
+            + &format!(
+                "\n  [[jobs.destinations]]\n  id = \"{TWO_WAY}\"\n  type = \"local\"\n  path = \"{}\"\n  mode = \"two-way\"\n",
+                w.path("dst3").display()
+            )),
+    );
+    w.write("src/m.txt", "a file that moves, long enough to hash");
+    w.seed(&w.path("src"), &w.path("dst"));
+    fs::create_dir_all(w.path("src/moved")).unwrap();
+    fs::rename(w.path("src/m.txt"), w.path("src/moved/m.txt")).unwrap();
+    w.write("src/a.txt", "a");
+    put(&w.path("dst3"), "only-there.txt", "only on the destination");
+    // A stale bisync lock left by a process that is gone.
+    let mut gone = StdCommand::new("/usr/bin/true").spawn().unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    fs::create_dir_all(w.workdir(TWO_WAY)).unwrap();
+    let lock = w.workdir(TWO_WAY).join("a..b.lck");
+    fs::write(&lock, format!(r#"{{"Session":"x","PID":"{pid}"}}"#)).unwrap();
+
+    let path = format!("{}:/usr/bin:/bin", w.rclone_dir.display());
+    let mut p = Pty::start_with(&w, &path, "jobs");
+    p.wait("➤ documents");
+    p.wait("u unattended");
+    p.press(b"u");
+    // Drawn inline under the shell's text, so looked for as printed.
+    p.wait_printed("Run documents without questions?");
+    // The note after the question is painted apart from it.
+    p.wait_printed("Run without questions? [y/N]");
+    p.wait_printed("n goes back");
+    p.wait_printed("delete a folder on the drive that you deleted here");
+    p.press(b"n");
+    p.wait("➤ documents");
+    assert!(!w.path("dst/a.txt").exists(), "nothing ran");
+    p.press(b"u");
+    wait_printed_times(&p, "Run without questions? [y/N]", 2);
+    p.press(b"y");
+    p.wait_printed("Press any key to go back to the jobs list.");
+    p.press(b" ");
+    p.wait("Ran documents");
+    p.press(b"q");
+    let all = p.finish();
+    assert!(all.contains("EXIT=0"), "{all}");
+    asked_nothing(&all);
+    assert!(
+        all.contains(&format!("stale lock left by process {pid}")),
+        "{all}"
+    );
+    assert!(!lock.exists());
+    assert!(w.path("dst/a.txt").exists());
+    assert!(
+        w.path("dst/moved/m.txt").exists(),
+        "moved, not copied again"
+    );
+    assert!(!w.path("dst/m.txt").exists());
+    assert!(w.path("dst3/a.txt").exists(), "merged");
+    assert!(w.path("src/only-there.txt").exists(), "merged both ways");
+    let state = w.state();
+    assert_eq!(state["runs"][format!("documents/{LOCAL}")]["outcome"], "ok");
+    assert_eq!(
+        state["runs"][format!("documents/{TWO_WAY}")]["outcome"],
+        "ok"
+    );
+}
+
+/// `u` on the menu's Jobs list, on its several-jobs row: all or some, the
+/// warning for every job, then the batch with no question at all; the
+/// closing summary says it ran unattended.
+#[test]
+fn u_on_the_several_jobs_row_runs_the_batch_without_questions() {
+    if !enabled() {
+        return;
+    }
+    let w = World::new();
+    w.two_jobs_with_a_move();
+    let path = format!("{}:/usr/bin:/bin", w.rclone_dir.display());
+    let mut p = Pty::start(&w, &path);
+    p.wait("Doctor");
+    p.press(b"\r");
+    p.wait("➤ documents");
+    p.press(b"\x1b[A");
+    p.wait("➤ Several jobs, one after another…");
+    p.press(b"u");
+    p.wait("2 jobs, run one after another in the order of the Jobs list.");
+    p.press(b"\r");
+    p.wait("Run 2 jobs without questions?");
+    p.wait("Run all 2 without questions? [y/N]   n goes back");
+    p.press(b"y");
+    p.wait("esc back");
+    p.press(b"\x1b");
+    p.wait("Ran 2 jobs");
+    p.press(b"q");
+    p.wait("Doctor");
+    p.press(b"q");
+    let all = p.finish();
+    assert!(all.contains("EXIT=0"), "{all}");
+    asked_nothing(&all);
+    assert!(
+        all.contains("Several jobs   2 jobs · 2 destinations · unattended"),
+        "{all}"
+    );
+    assert!(w.path("dst/a.txt").exists());
+    assert!(w.path("dst3/c.txt").exists());
+    assert!(w.path("dst3/moved/m.txt").exists(), "moved without asking");
+    assert!(!w.path("dst3/m.txt").exists());
+}
+
+/// An unattended run never asks about a folder deleted here: it is kept
+/// on the destination and put on hold, as without a terminal.
+#[test]
+fn u_keeps_a_folder_deleted_here_without_asking() {
+    if !enabled() {
+        return;
+    }
+    let w = World::new();
+    let (id, dst) = w.two_way(Kind::Local);
+    filler(&w);
+    w.write("src/Old projects/2019/a.txt", "a");
+    w.write("src/Old projects/keep.txt", "keep");
+    w.sync_ok(id, &[]);
+    w.remove("src/Old projects/2019");
+    let folder = "Old projects/2019";
+    let path = format!("{}:/usr/bin:/bin", w.rclone_dir.display());
+    let mut p = Pty::start_with(&w, &path, "jobs");
+    p.wait("➤ documents");
+    p.press(b"u");
+    p.wait_printed("Run without questions? [y/N]");
+    p.press(b"y");
+    p.wait_printed("Press any key to go back to the jobs list.");
+    p.press(b" ");
+    p.wait("documents");
+    p.press(b"q");
+    let all = p.finish();
+    assert!(all.contains("EXIT=0"), "{all}");
+    asked_nothing(&all);
+    assert!(dst.join(folder).join("a.txt").exists(), "kept there");
+    assert!(!w.path("src").join(folder).exists());
+    assert_eq!(
+        w.state()["holds"][format!("documents/{id}")],
+        serde_json::json!([folder])
+    );
+}
+
+/// An unattended run where more than half the files would be deleted on
+/// a two-way destination: that destination is skipped with a reason that
+/// points at an ordinary run, nothing deleted, and the next destination
+/// still runs.
+#[test]
+fn u_skips_a_more_than_half_deletion_and_runs_the_next_destination() {
+    if !enabled() {
+        return;
+    }
+    let w = World::new();
+    w.config(
+        &(format!(
+            "\n  [[jobs.destinations]]\n  id = \"{TWO_WAY}\"\n  type = \"local\"\n  path = \"{}\"\n  mode = \"two-way\"\n",
+            w.path("dst").display()
+        ) + &w.local_destination(LOCAL, &w.path("dst2"))),
+    );
+    for i in 0..10 {
+        w.write(&format!("src/f{i}.txt"), "x");
+    }
+    let (code, lines) = w.run_json(&["--yes"]);
+    assert_eq!(code, Some(0), "{lines:#?}");
+    for i in 0..6 {
+        w.remove(&format!("src/f{i}.txt"));
+    }
+    w.write("src/new.txt", "new");
+    let path = format!("{}:/usr/bin:/bin", w.rclone_dir.display());
+    let mut p = Pty::start_with(&w, &path, "jobs");
+    p.wait("➤ documents");
+    p.press(b"u");
+    p.wait_printed("Run without questions? [y/N]");
+    p.press(b"y");
+    p.wait_printed("Press any key to go back to the jobs list.");
+    p.press(b" ");
+    p.wait("documents");
+    p.press(b"q");
+    let all = p.finish();
+    assert!(all.contains("EXIT=0"), "{all}");
+    asked_nothing(&all);
+    assert!(
+        all.contains(
+            "not run: 6 of 10 files and folders (60.0%) would be deleted on the drive, which \
+             needs confirming (run documents with Enter)"
+        ),
+        "{all}"
+    );
+    assert_eq!(contents(&w.path("dst")).len(), 10, "nothing deleted");
+    assert!(!w.path("dst/new.txt").exists());
+    assert!(w.path("dst2/new.txt").exists(), "the next destination ran");
+}
+
+/// `run documents --yes` on a terminal removes a stale bisync lock
+/// without asking (the note about it is on the run screen only).
+#[test]
+fn yes_on_a_terminal_removes_a_stale_lock_without_asking() {
+    if !enabled() {
+        return;
+    }
+    let w = World::new();
+    let (id, _dst) = w.two_way(Kind::Local);
+    filler(&w);
+    w.sync_ok(id, &[]);
+    w.write("src/new.txt", "new");
+    let mut gone = StdCommand::new("/usr/bin/true").spawn().unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    let lock = w.workdir(id).join("a..b.lck");
+    fs::write(&lock, format!(r#"{{"Session":"x","PID":"{pid}"}}"#)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", w.rclone_dir.display());
+    let p = Pty::start_with(&w, &path, "run documents --yes");
+    let all = p.finish();
+    assert!(all.contains("EXIT=0"), "{all}");
+    asked_nothing(&all);
+    assert!(!lock.exists());
+    assert!(w.path("dst/new.txt").exists());
+}
+
+/// `u` in the `onefolder run` picker: the warning, then the job with no
+/// question.
+#[test]
+fn u_in_the_run_picker_runs_without_questions() {
+    if !enabled() {
+        return;
+    }
+    let w = World::new();
+    w.two_jobs_with_a_move();
+    let path = format!("{}:/usr/bin:/bin", w.rclone_dir.display());
+    let mut p = Pty::start_with(&w, &path, "run");
+    p.wait_printed("Run which job?");
+    p.wait_printed("u unattended");
+    // Down to photos, whose moved file would ask.
+    p.press(b"\x1b[B");
+    p.press(b"u");
+    p.wait_printed("Run photos without questions?");
+    p.wait_printed("move files on the drive that you moved here");
+    p.press(b"y");
+    let all = p.finish();
+    assert!(all.contains("EXIT=0"), "{all}");
+    asked_nothing(&all);
+    assert!(w.path("dst3/c.txt").exists());
+    assert!(w.path("dst3/moved/m.txt").exists(), "moved without asking");
+    assert!(!w.path("dst/a.txt").exists(), "documents was not chosen");
+}
+
+/// An unattended batch whose first job needs confirming: that job is
+/// skipped with its real reason in the closing summary (not "not
+/// confirmed"), and the next job still runs.
+#[test]
+fn an_unattended_batch_skips_a_job_that_needs_confirming_and_runs_the_next() {
+    if !enabled() {
+        return;
+    }
+    let w = World::new();
+    w.config(&format!(
+        "\n  [[jobs.destinations]]\n  id = \"{TWO_WAY}\"\n  type = \"local\"\n  path = \"{}\"\n  mode = \"two-way\"\n\n[[jobs]]\nname = \"photos\"\nsource = \"{}\"\n\n  [[jobs.destinations]]\n  id = \"{LOCAL}\"\n  type = \"local\"\n  path = \"{}\"\n",
+        w.path("dst").display(),
+        w.path("src2").display(),
+        w.path("dst2").display()
+    ));
+    w.write("src2/p.txt", "p");
+    for i in 0..10 {
+        w.write(&format!("src/f{i}.txt"), "x");
+    }
+    let (code, lines) = w.run_json(&["--yes"]);
+    assert_eq!(code, Some(0), "{lines:#?}");
+    for i in 0..6 {
+        w.remove(&format!("src/f{i}.txt"));
+    }
+    let path = format!("{}:/usr/bin:/bin", w.rclone_dir.display());
+    let mut p = Pty::start_with(&w, &path, "jobs");
+    p.wait("➤ documents");
+    p.press(b"\x1b[A");
+    p.wait("➤ Several jobs, one after another…");
+    p.press(b"u");
+    p.wait_printed("2 jobs, run one after another");
+    p.press(b"\r");
+    p.wait_printed("Run all 2 without questions? [y/N]");
+    p.press(b"y");
+    p.wait_printed("Press any key to go back to the jobs list.");
+    p.press(b" ");
+    p.wait("2 jobs");
+    p.press(b"q");
+    let all = p.finish();
+    assert!(all.contains("EXIT=0"), "{all}");
+    asked_nothing(&all);
+    let closing = &all[all
+        .find("Several jobs   2 jobs")
+        .unwrap_or_else(|| panic!("no closing summary: {all}"))..];
+    assert!(closing.contains("skipped"), "{closing}");
+    assert!(
+        closing.contains("would be deleted on the drive, which needs confirming (run documents"),
+        "{closing}"
+    );
+    assert!(!closing.contains("not confirmed"), "{closing}");
+    assert_eq!(contents(&w.path("dst")).len(), 10, "nothing deleted");
+    assert!(w.path("dst2/p.txt").exists(), "the next job ran");
+}
+
+/// `onefolder run --folder-deletes delete`, `u` in the picker: the
+/// warning says the folder will be deleted, and it is.
+#[test]
+fn the_warning_says_what_folder_deletes_will_do() {
+    if !enabled() {
+        return;
+    }
+    let w = World::new();
+    let (id, dst) = w.two_way(Kind::Local);
+    filler(&w);
+    w.write("src/Old projects/2019/a.txt", "a");
+    w.write("src/Old projects/keep.txt", "keep");
+    w.sync_ok(id, &[]);
+    w.remove("src/Old projects/2019");
+    let folder = "Old projects/2019";
+    let path = format!("{}:/usr/bin:/bin", w.rclone_dir.display());
+    let mut p = Pty::start_with(&w, &path, "run --folder-deletes delete");
+    p.wait_printed("u unattended");
+    p.press(b"u");
+    p.wait_printed("Run without questions? [y/N]");
+    p.wait_printed("delete a folder on the drive that you deleted here (--folder-deletes delete)");
+    p.press(b"y");
+    let all = p.finish();
+    assert!(all.contains("EXIT=0"), "{all}");
+    assert!(!all.contains("the folder is kept and put on hold"), "{all}");
+    asked_nothing(&all);
+    assert!(!dst.join(folder).exists(), "deleted, as the warning said");
+}

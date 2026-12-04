@@ -459,10 +459,12 @@ pub struct JobLine {
 /// The batch's closing summary, after the jobs' own: a line per job with
 /// how it ended, under it a line per destination with its outcome and
 /// reason, framed by rules. `width` is the terminal's: long destinations
-/// are shortened in the middle and long reasons go under their line.
+/// are shortened in the middle and long reasons go under their line. The
+/// title says `· dry run` or `· unattended` for such a batch.
 pub fn closing_lines(
     jobs: &[JobLine],
     dry_run: bool,
+    unattended: bool,
     elapsed_ms: u64,
     width: Option<usize>,
 ) -> Vec<Vec<Segment>> {
@@ -475,6 +477,9 @@ pub fn closing_lines(
     );
     if dry_run {
         title.push_str(&format!(" {d} dry run"));
+    }
+    if unattended {
+        title.push_str(&format!(" {d} unattended"));
     }
     title.push_str(&format!(" {d} {}", format_duration(elapsed_ms)));
     // Fitted like the rules: never wider than the terminal, never
@@ -568,12 +573,13 @@ pub fn closing_lines(
 pub fn render_closing(
     jobs: &[JobLine],
     dry_run: bool,
+    unattended: bool,
     elapsed_ms: u64,
     colour: bool,
     width: Option<usize>,
 ) -> String {
     let mut out = String::new();
-    for line in closing_lines(jobs, dry_run, elapsed_ms, width) {
+    for line in closing_lines(jobs, dry_run, unattended, elapsed_ms, width) {
         let text: String = line
             .iter()
             .map(|(text, tone)| theme::paint(text, *tone, colour))
@@ -867,9 +873,9 @@ mod tests {
         let jobs = closing_jobs();
         snapshot(
             "batch_closing",
-            render_closing(&jobs, false, 1_120_000, false, None),
+            render_closing(&jobs, false, false, 1_120_000, false, None),
         );
-        let narrow = render_closing(&jobs, true, 1_120_000, false, Some(60));
+        let narrow = render_closing(&jobs, true, false, 1_120_000, false, Some(60));
         snapshot("batch_closing_60", narrow.clone());
         assert!(
             narrow.lines().all(|l| crate::ui::width(l) <= 60),
@@ -877,10 +883,16 @@ mod tests {
         );
         assert!(narrow.contains("4 jobs · 4 destinations · dry run · 18m 40s"));
         // The title is fitted like the rules, down to the narrowest width.
-        let tight = render_closing(&jobs, true, 1_120_000, false, Some(40));
+        let tight = render_closing(&jobs, true, false, 1_120_000, false, Some(40));
         let title = tight.lines().nth(1).unwrap();
         assert!(crate::ui::width(title) <= 40, "{tight}");
         assert!(title.starts_with("Several jobs   4 jobs"), "{tight}");
+        // An unattended batch says so in its title.
+        let unattended = render_closing(&jobs, false, true, 1_120_000, false, None);
+        assert!(
+            unattended.contains("Several jobs   4 jobs · 4 destinations · unattended · 18m 40s"),
+            "{unattended}"
+        );
     }
 
     #[test]

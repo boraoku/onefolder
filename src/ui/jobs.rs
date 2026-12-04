@@ -371,6 +371,11 @@ pub enum Action {
     Partial(String),
     /// The `Several jobs, one after another…` row.
     Several,
+    /// `u` on a job: run it unattended, once its warning is answered.
+    Unattended(String),
+    /// `u` on the several-jobs row: all or some, the warning, then the
+    /// batch unattended.
+    UnattendedSeveral,
     /// The job was moved one place down (or up) on the screen; the config
     /// should follow. Handled by [`run`]'s `moved`, never returned.
     Move {
@@ -405,11 +410,12 @@ pub struct Screen {
 }
 
 /// The keys of the jobs list, for its `?` overlay.
-pub const KEYS: [(&str, &str); 13] = [
+pub const KEYS: [(&str, &str); 14] = [
     ("↑↓", "move"),
     ("g  G", "first, last"),
     ("enter", "run the job, or several"),
     ("p", "run some of its destinations"),
+    ("u", "run without questions (warns first)"),
     ("a", "add a job"),
     ("e", "edit the job"),
     ("d", "remove the job (asks first)"),
@@ -623,6 +629,8 @@ impl Screen {
             KeyCode::Char('p') if self.on_several => {}
             KeyCode::Char('p') if self.on_partial() => return self.selected().map(Action::Partial),
             KeyCode::Char('p') => return self.selected().map(Action::Run),
+            KeyCode::Char('u') if self.on_several => return Some(Action::UnattendedSeveral),
+            KeyCode::Char('u') => return self.selected().map(Action::Unattended),
             KeyCode::Char('d') | KeyCode::Delete if self.on_several => {
                 self.message = pick_a_job("remove");
             }
@@ -711,16 +719,19 @@ impl Screen {
             vec![("a add", 1), ("? keys", 2), ("q back", KEEP)]
         } else {
             let mut keys = vec![("enter run", KEEP)];
-            // `p` stays longer than reordering and remove, so it is
-            // offered at 80 columns.
+            // `p` and `u` stay longer than reordering and remove, so they
+            // are offered at 80 columns.
             if self.on_partial() {
-                keys.push(("p partial", 3));
+                keys.push(("p partial", 4));
             }
-            keys.extend([("a add", 5), ("e edit", 4), ("d remove", 2)]);
+            if !self.shown().is_empty() {
+                keys.push(("u unattended", 3));
+            }
+            keys.extend([("a add", 6), ("e edit", 5), ("d remove", 2)]);
             if self.jobs.len() > 1 && self.filter.is_empty() {
                 keys.push(("j/k move", 1));
             }
-            keys.extend([("/ filter", 0), ("? keys", 6), ("q back", KEEP)]);
+            keys.extend([("/ filter", 0), ("? keys", 7), ("q back", KEEP)]);
             keys
         };
         let text = |keys: &[(&str, u8)]| {
@@ -1375,17 +1386,25 @@ mod tests {
         let mut s = Screen::new(mockup(), NOW);
         assert_eq!(
             s.hints(None),
-            "enter run · p partial · a add · e edit · d remove · j/k move · / filter · ? keys · q back"
+            "enter run · p partial · u unattended · a add · e edit · d remove · j/k move · \
+             / filter · ? keys · q back"
         );
-        // `/` goes first, then the move keys, so `p` stays at 80 columns.
+        // `/` goes first, then the move keys and remove, so `p` and `u`
+        // stay at 80 columns.
+        assert_eq!(
+            s.hints(Some(99)),
+            "enter run · p partial · u unattended · a add · e edit · d remove · j/k move · \
+             ? keys · q back"
+        );
         assert_eq!(
             s.hints(Some(86)),
-            "enter run · p partial · a add · e edit · d remove · j/k move · ? keys · q back"
+            "enter run · p partial · u unattended · a add · e edit · d remove · ? keys · q back"
         );
         assert_eq!(
             s.hints(Some(76)),
-            "enter run · p partial · a add · e edit · d remove · ? keys · q back"
+            "enter run · p partial · u unattended · a add · e edit · ? keys · q back"
         );
+        // Then `u`, then `p`.
         assert_eq!(
             s.hints(Some(60)),
             "enter run · p partial · a add · e edit · ? keys · q back"
@@ -1394,21 +1413,24 @@ mod tests {
         s.cursor = 1;
         assert_eq!(
             s.hints(None),
-            "enter run · a add · e edit · d remove · j/k move · / filter · ? keys · q back"
+            "enter run · u unattended · a add · e edit · d remove · j/k move · / filter · \
+             ? keys · q back"
         );
+        // On the several-jobs row `u` runs several unattended, `p` nothing.
         s.cursor = 0;
         s.on_several = true;
         assert!(!s.hints(None).contains("p partial"));
-        // On a job with one destination, at 80 columns the move keys stay.
+        assert!(s.hints(None).contains("u unattended"));
+        // On a job with one destination, at 80 columns remove stays.
         s.on_several = false;
         s.cursor = 1;
         assert_eq!(
             s.hints(Some(76)),
-            "enter run · a add · e edit · d remove · j/k move · ? keys · q back"
+            "enter run · u unattended · a add · e edit · d remove · ? keys · q back"
         );
         assert_eq!(
             s.hints(Some(60)),
-            "enter run · a add · e edit · d remove · ? keys · q back"
+            "enter run · u unattended · a add · e edit · ? keys · q back"
         );
         // Edit stays longer than the destructive remove.
         assert_eq!(
@@ -1418,6 +1440,9 @@ mod tests {
         assert_eq!(s.hints(Some(30)), "enter run · ? keys · q back");
         assert_eq!(s.hints(Some(10)), "enter run · q back");
         snapshot("jobs_50", render(&s, 50));
+        // No job matches the filter: nothing to run unattended.
+        s.filter = "zzz".into();
+        assert!(!s.hints(None).contains("u unattended"));
     }
 
     #[test]
@@ -1451,6 +1476,44 @@ mod tests {
             s.handle_key(key(KeyCode::Char('p'))),
             Some(Action::Partial("documents".into()))
         );
+    }
+
+    #[test]
+    fn u_runs_a_job_or_several_unattended() {
+        let mut s = Screen::new(mockup(), NOW);
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('u'))),
+            Some(Action::Unattended("documents".into()))
+        );
+        // On a job with one destination too: every destination runs.
+        s.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('u'))),
+            Some(Action::Unattended("photos".into()))
+        );
+        // On the several-jobs row: several, unattended.
+        s.handle_key(key(KeyCode::Char('g')));
+        assert!(s.on_several);
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('u'))),
+            Some(Action::UnattendedSeveral)
+        );
+        // While the filter is typed it is a letter of it.
+        s.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(s.handle_key(key(KeyCode::Char('u'))), None);
+        assert_eq!(s.filter, "u");
+        // Filtered, u goes by the job under the cursor.
+        s.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Char('u'))),
+            Some(Action::Unattended("documents".into()))
+        );
+        // No job matches: nothing.
+        s.filter = "zzz".into();
+        assert_eq!(s.handle_key(key(KeyCode::Char('u'))), None);
+        // No jobs at all: nothing.
+        let mut empty = Screen::new(Vec::new(), NOW);
+        assert_eq!(empty.handle_key(key(KeyCode::Char('u'))), None);
     }
 
     #[test]

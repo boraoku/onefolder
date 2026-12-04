@@ -128,13 +128,13 @@ The same commands work in PowerShell on Windows, where the binary is `onefolder.
 
 OneFolder can delete files on a destination, so every run previews first, checks that each drive is the one you set up, and asks before anything it cannot undo. When OneFolder cannot prove a destination is safe to sync, that destination does not run.
 
-- **Preview first**: Every run shows what it will do and asks before doing it; `--yes` skips that confirmation. `--dry-run` shows what would change and stops
+- **Preview first**: Every run shows what it will do and asks before doing it; `--yes` skips that confirmation, and so does a run [without questions](#without-questions) (`u`), after one warning at the start. `--dry-run` shows what would change and stops
 - **System files stay put**: `.DS_Store`, `Thumbs.db` and the like are always excluded, and leaving a file out never deletes it: a file that was synced before it was excluded stays where it is on both sides
-- **Deletion limit**: If a two-way run would delete more than half the files on either side, the preview says so in red and asks, even with `--yes`. Without a terminal such a run is not carried out; that destination is reported as declined. The same applies when every file changed and would be copied over
+- **Deletion limit**: If a two-way run would delete more than half the files on either side, the preview says so in red and asks, even with `--yes`. Without a terminal, and in a run without questions (`u`), such a run is not carried out; that destination is reported as declined, with the reason in the closing summary and in the `done` event, and the next one runs. The same applies when every file changed and would be copied over
 - **One run per job**: Each job takes a run lock while it runs, so two runs of the same job never overlap
 - **Conflict copies**: Where a file changed on both sides, the local copy wins and the destination's copy is kept as a `.conflict` copy; nothing is lost
 - **Logs are kept**: Every run writes the full rclone output to a log file, named in the summary block and in `onefolder status`. Logs are never deleted automatically; `onefolder doctor --prune-logs` removes old ones when you ask, with the exceptions listed under [Status and doctor](#status-and-doctor)
-- **Folders are never deleted without a yes**: A deleted folder is only deleted on the destination when you answer the folder prompt. `--yes` does not answer it, and a run without a terminal keeps the folder
+- **Folders are never deleted without a yes**: A deleted folder is only deleted on the destination when you answer the folder prompt. `--yes` does not answer it; a run without a terminal, and a run without questions (`u`), keeps the folder and puts it on hold
 - **Exit codes**: `onefolder run` exits 0 when every destination finished ok, 1 on a partial result and 2 when it refused or everything failed; see [Flags and exit codes](#run)
 
 ## Features in Detail
@@ -203,7 +203,7 @@ In the form, the folder fields (the source, a local destination's folder and a O
 
 When a local destination is on an external drive, OneFolder records the drive's identity (mount point, name and UUID) at this point. See [External drives](#external-drives).
 
-On a terminal, `onefolder jobs` (or **Jobs** in the menu) opens the jobs list (`a` add, `e` edit, `d` remove, Enter runs, `p` runs some of a job's destinations, `/` filters, `?` shows the keys). On this list `↑`/`↓` move the cursor, and `j` and `k` move the highlighted job down or up the list (Shift+`j`/`k` too); the new order is saved to the config straight away, comments and all, and every list of jobs and every batch follows it. Reordering waits until a filter is cleared. After a run started from the list, the list comes back with fresh statuses and the cursor where it was. A destination whose drive is unplugged reads `◎ not mounted (3d ago)`, with when it last ran for real (`◎ not answering (3d ago)` for a hanging network drive; just `◎ not mounted` if it never has, and the time is left out first on a narrow terminal). `jobs list` prints it instead, with `· hidden files copied` after the source of a job that copies them (`jobs list --json` has `copy_hidden` for every job). `onefolder jobs edit documents` opens the form again; `jobs edit --help` lists the flags for editing from scripts.
+On a terminal, `onefolder jobs` (or **Jobs** in the menu) opens the jobs list (`a` add, `e` edit, `d` remove, Enter runs, `p` runs some of a job's destinations, `u` runs it [without questions](#without-questions), `/` filters, `?` shows the keys). On this list `↑`/`↓` move the cursor, and `j` and `k` move the highlighted job down or up the list (Shift+`j`/`k` too); the new order is saved to the config straight away, comments and all, and every list of jobs and every batch follows it. Reordering waits until a filter is cleared. After a run started from the list, the list comes back with fresh statuses and the cursor where it was. A destination whose drive is unplugged reads `◎ not mounted (3d ago)`, with when it last ran for real (`◎ not answering (3d ago)` for a hanging network drive; just `◎ not mounted` if it never has, and the time is left out first on a narrow terminal). `jobs list` prints it instead, with `· hidden files copied` after the source of a job that copies them (`jobs list --json` has `copy_hidden` for every job). `onefolder jobs edit documents` opens the form again; `jobs edit --help` lists the flags for editing from scripts.
 
 ### Run
 
@@ -313,6 +313,28 @@ Each preview still asks, with one more answer: `a` is yes to this preview and to
 
 The batch ends with a closing summary: a line per job, and under it a line per destination with its outcome and reason. From the command line, `onefolder run documents records` runs those jobs and `onefolder run --all` runs every job; `--all --yes` is the unattended form. Without a terminal, `Job 2 of 3: records` is printed before each job instead of the line at the top. `--dest` belongs to one job and is refused with several; a job name that does not exist refuses the whole batch before anything runs. `--resync` and `--folder-deletes` apply to every two-way destination of every job in the batch, so `run --all --resync` rebuilds every two-way pair. A single job runs exactly as before, and a name given twice (`run documents documents`) is a single run; `--all` is a batch even when there is only one job, so a script can always rely on the `batch-done` event.
 
+#### Without questions
+
+Where Enter runs a job (the jobs list, and the `Run which job?` list of `onefolder run` on its own), `u` runs it without stopping to ask, so you can start it and walk away. On the `Several jobs, one after another…` row, `u` first asks for all of them or a choice, as Enter does, and then runs them one after another without questions. Before anything runs, one warning says what that means for the destinations in the run (here a job with a one-way destination on a drive and a two-way one on OneDrive, on a wide terminal; a narrower one wraps the lines):
+
+```text
+  Run documents without questions?
+
+  OneFolder will not stop to ask. On each destination it will
+    · go ahead after the preview and copy new and changed files
+    · move files on the drive that you moved here, instead of copying them again
+    · carry changes and deletions both ways on two-way destinations, and merge both sides on a first sync or when the sync state has to be rebuilt
+    · remove a stale lock left by a stopped run
+
+  It will not, without you
+    · delete a folder on OneDrive that you deleted here: the folder is kept and put on hold
+    · delete more than half the files on a side, or copy every file because all of them changed: that destination is skipped
+
+  Run without questions? [y/N]   n goes back
+```
+
+`y` starts the run; `n`, Enter and Esc go back with nothing run. Lines that do not apply are left out (the moved-files line without a one-way destination; the two-way line, the stale lock and everything under "It will not" without a two-way one), and "there" is said as "on OneDrive" or "on the drive" when the destinations are all of one kind; for several jobs it reads `Run 3 jobs without questions?` and `Run all 3 without questions? [y/N]`. The warning describes the run as its options make it: with `onefolder run --dest …` only the destinations named; with `--folder-deletes delete` (or `restore`) the folder line moves under what it will do, `delete a folder on OneDrive that you deleted here (--folder-deletes delete)`; with `--moves copy` (or `--moves ask`, which cannot ask here) it says the moved files are copied again instead of moved; and with `--dry-run` it only says that each preview is shown without stopping to ask and nothing changes. The run itself is the ordinary one, with a dim `unattended` after its title (and `· unattended` in a batch's closing summary): every preview, plan and first merge goes ahead, moved files are moved, and a stale bisync lock is removed. What needs you is never done without you: a folder deleted here is kept on the destination and put on hold (as a run without a terminal does; release it later with `onefolder jobs release`), and a two-way plan that would delete more than half the files on a side, or copy every file, is not run; that destination is reported as skipped with the reason, in the closing summary too (`not run: 6 of 10 files and folders (60.0%) would be deleted on the drive, which needs confirming (run documents with Enter)`), and the next destination, and the next job, still run. The offer to run again with a safety limit lifted is not made either. This is not the same as `--yes` on a terminal, which still asks the folder prompt and the safety question; there is no flag for it, and `onefolder run --all --yes` stays the form for scripts.
+
 <details>
 <summary><strong>The main menu</strong></summary>
 
@@ -332,7 +354,7 @@ OneFolder
 ↑↓ j/k move · enter select · ? keys · q quit
 ```
 
-**Jobs** is where jobs are run as well as managed: Enter on a job runs it, `p` runs some of its destinations, and the `Several jobs, one after another…` row at the top runs a batch. On a narrower terminal the hints are shortened with `…` (the Jobs hint drops the last run first, then the drive warning, and keeps the count). Arrows or `j`/`k` move, `g`/`G` go to the first or last item, and Enter opens the selected item. The whole session stays full screen, from the menu to the run screen and back, so your shell's earlier output never shows in between: an item's output (a run's summary, Status, Doctor, an account's sign-in) appears on its own screen, where `↑`/`↓`, `j`/`k`, `pgup`/`pgdn` and `g`/`G` scroll and any other key comes back to the menu; the jobs and accounts lists come back to it with `q`. When you quit, the summary of every run of the session is printed to the terminal, so the results and their `Log:` paths stay in your scrollback. `?` shows the keys, `/` filters the jobs list and the accounts list (type to filter, Enter keeps the filter, Esc clears it), and `q` or Esc quits. Ctrl-C quits OneFolder from any screen (exit code 130), except the run screen, where the first Ctrl-C stops the run. The hints say how many jobs and accounts there are, whether a drive is unplugged or a remote is missing from rclone's config, which jobs need a look, and how many logs there are; none of it needs the network.
+**Jobs** is where jobs are run as well as managed: Enter on a job runs it, `p` runs some of its destinations, `u` runs it without questions, and the `Several jobs, one after another…` row at the top runs a batch. On a narrower terminal the hints are shortened with `…` (the Jobs hint drops the last run first, then the drive warning, and keeps the count). Arrows or `j`/`k` move, `g`/`G` go to the first or last item, and Enter opens the selected item. The whole session stays full screen, from the menu to the run screen and back, so your shell's earlier output never shows in between: an item's output (a run's summary, Status, Doctor, an account's sign-in) appears on its own screen, where `↑`/`↓`, `j`/`k`, `pgup`/`pgdn` and `g`/`G` scroll and any other key comes back to the menu; the jobs and accounts lists come back to it with `q`. When you quit, the summary of every run of the session is printed to the terminal, so the results and their `Log:` paths stay in your scrollback. `?` shows the keys, `/` filters the jobs list and the accounts list (type to filter, Enter keeps the filter, Esc clears it), and `q` or Esc quits. Ctrl-C quits OneFolder from any screen (exit code 130), except the run screen, where the first Ctrl-C stops the run. The hints say how many jobs and accounts there are, whether a drive is unplugged or a remote is missing from rclone's config, which jobs need a look, and how many logs there are; none of it needs the network.
 
 </details>
 
@@ -653,7 +675,7 @@ A merge copies files missing on either side and lets the local copy win where th
 
 **Names too long.** bisync names its working files after both folder paths, and together they must fit in 255 bytes. The job form warns before saving; if a run reports it, use a shorter source or destination path.
 
-**A stale lock.** If OneFolder or rclone was killed, a lock may be left behind. A run lock at `runs/<job>.lock` whose process is gone (or is no longer OneFolder, or dates from before the computer last started) is stale; the next run removes it and says so. For bisync's lock in the working directory, OneFolder asks on a terminal whether to remove it; `--yes` removes it without asking. `status` and `doctor` show a run in progress or a stale lock.
+**A stale lock.** If OneFolder or rclone was killed, a lock may be left behind. A run lock at `runs/<job>.lock` whose process is gone (or is no longer OneFolder, or dates from before the computer last started) is stale; the next run removes it and says so. For bisync's lock in the working directory, OneFolder asks on a terminal whether to remove it; `--yes` (on a terminal too) and a run without questions (`u`) remove it without asking. `status` and `doctor` show a run in progress or a stale lock.
 
 **A hanging network drive.** If a network volume stops answering, the drive check before a run reports that it "did not answer in 10 seconds, is a network drive hanging?" rather than waiting forever, and the jobs list and menu show the drive as "not answering" after 2 seconds. Reconnect or eject the share and run again.
 

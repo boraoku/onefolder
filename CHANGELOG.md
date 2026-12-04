@@ -6,6 +6,52 @@ versioning; the release workflow publishes a version when its tag (such as
 the Unreleased section to `## <version> - <date>`, which dist uses as the
 release notes.
 
+## Unreleased
+
+### Run without questions
+
+- Where Enter runs a job (the Jobs list, and `Run which job?` of
+  `onefolder run` on its own), `u` runs it without stopping to ask. On
+  the `Several jobs, one after another…` row, `u` first asks for all of
+  them or a choice, then runs them one after another without questions.
+- One warning comes first, saying what will happen on each destination
+  without asking and what will not happen without you, fitted to the
+  run's destinations and to its options (`--dest`, `--folder-deletes`,
+  `--moves`, `--dry-run`): `Run documents without questions? [y/N]`. `y`
+  starts the run; `n`, Enter and Esc go back with nothing run.
+- Every preview, plan and first merge goes ahead, moved files are moved
+  and a stale lock is removed. A folder deleted here is kept on the
+  destination and put on hold, and a two-way plan that would delete more
+  than half the files on a side (or copy every file) is not run: that
+  destination is skipped with `not run: ... which needs confirming (run
+  documents with Enter)` and the next one runs. The offer to run again
+  with a safety limit lifted is not made.
+- The run screen says `unattended` after its title, and a batch's
+  closing summary says `· unattended`. The Jobs list's keys line shows
+  `u unattended`; at 80 columns `d remove` now gives way to it.
+- `--yes` is unchanged: on a terminal it still asks the folder prompt and
+  the safety question. There is no new flag; `onefolder run --all --yes`
+  stays the form for scripts.
+
+### Changed
+
+- A destination that is not run because it needs a yes nobody could give
+  (a two-way plan that needs confirming, without a terminal or in a run
+  without questions) keeps its reason in the closing summary, where it
+  reads `skipped` and the reason instead of `not confirmed`, and in the
+  `done` and `batch-done` events, whose `reason` was `not confirmed`
+  (the `outcome` stays `declined`). A destination not run because the
+  run was stopped at a question likewise keeps `not run, the run was
+  stopped`. `not confirmed` is kept for an answer of no. The Jobs list
+  then says `Did not run documents: it needs confirming, run it with
+  Enter`.
+
+### Fixed
+
+- `--yes` on a terminal no longer asks whether to remove a stale bisync
+  lock: it removes it without asking, as the README said (and so does a
+  batch after `a`, yes to the rest).
+
 ## 0.5.0 - 2026-11-06
 
 ### Added

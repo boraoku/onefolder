@@ -524,8 +524,28 @@ pub async fn interactive(paths: &Paths, rclone: &Rclone) -> Result<ExitCode> {
             screen::Action::Move { .. } => {
                 unreachable!("screen::run saves a move through its callback")
             }
-            screen::Action::Run(name) => {
-                let opts = super::run::Options::default();
+            screen::Action::Run(name) | screen::Action::Unattended(name) => {
+                let unattended = matches!(action, screen::Action::Unattended(_));
+                if unattended {
+                    let file = match load(paths) {
+                        Ok(file) => file,
+                        Err(f) => return report("jobs", false, f),
+                    };
+                    // No to the warning: the list as it was, nothing run.
+                    if !super::run::confirm_unattended(
+                        &file.config,
+                        std::slice::from_ref(name),
+                        &super::run::Options::default(),
+                    )
+                    .await?
+                    {
+                        continue;
+                    }
+                }
+                let opts = super::run::Options {
+                    unattended,
+                    ..super::run::Options::default()
+                };
                 let mut ended = RunEnd::NotRun;
                 super::run::run_job_ended(paths, rclone, Some(name), &opts, &mut ended).await?;
                 if let Err(f) = after_run(paths, &mut screen, name, &ended, Some(name)).await? {
@@ -558,7 +578,8 @@ pub async fn interactive(paths: &Paths, rclone: &Rclone) -> Result<ExitCode> {
                 }
                 continue;
             }
-            screen::Action::Several => {
+            screen::Action::Several | screen::Action::UnattendedSeveral => {
+                let unattended = matches!(action, screen::Action::UnattendedSeveral);
                 let file = match load(paths) {
                     Ok(file) => file,
                     Err(f) => return report("jobs", false, f),
@@ -573,18 +594,37 @@ pub async fn interactive(paths: &Paths, rclone: &Rclone) -> Result<ExitCode> {
                     }
                     continue;
                 }
-                let opts = super::run::Options::default();
+                let opts = super::run::Options {
+                    unattended,
+                    ..super::run::Options::default()
+                };
                 let mut ended = RunEnd::NotRun;
-                let what = match super::run::pick_several(paths, &file.config).await? {
+                let chosen = match super::run::pick_several(paths, &file.config).await? {
                     // Back from all or some: the list as it was.
                     None => continue,
+                    Some(chosen) => chosen,
+                };
+                if unattended {
+                    let names = match &chosen {
+                        super::run::Chosen::Several(names)
+                        | super::run::Chosen::Unattended(names) => names.clone(),
+                        super::run::Chosen::Job(name) | super::run::Chosen::Partial(name, _) => {
+                            vec![name.clone()]
+                        }
+                    };
+                    // No to the warning: the list as it was, nothing run.
+                    if !super::run::confirm_unattended(&file.config, &names, &opts).await? {
+                        continue;
+                    }
+                }
+                let what = match chosen {
                     // All or some never gives some of a job's destinations.
-                    Some(super::run::Chosen::Job(name) | super::run::Chosen::Partial(name, _)) => {
+                    super::run::Chosen::Job(name) | super::run::Chosen::Partial(name, _) => {
                         super::run::run_job_ended(paths, rclone, Some(&name), &opts, &mut ended)
                             .await?;
                         name
                     }
-                    Some(super::run::Chosen::Several(names)) => {
+                    super::run::Chosen::Several(names) | super::run::Chosen::Unattended(names) => {
                         let what = format!("{} jobs", names.len());
                         super::run::run_batch_ended(paths, rclone, Some(names), &opts, &mut ended)
                             .await?;
@@ -670,6 +710,17 @@ fn ran_message(what: &str, ended: &RunEnd) -> (String, Tone) {
                 JobEnd::Stopped => warn(format!("Stopped {what}")),
                 _ if results.iter().all(|r| *r == DestResult::Declined) => {
                     warn(format!("Did not run {what}: not confirmed"))
+                }
+                // Nobody could confirm it (an unattended run): say what it
+                // needs rather than "not confirmed".
+                _ if !results.is_empty()
+                    && results
+                        .iter()
+                        .all(|r| matches!(r, DestResult::Declined | DestResult::Unconfirmed)) =>
+                {
+                    warn(format!(
+                        "Did not run {what}: it needs confirming, run it with Enter"
+                    ))
                 }
                 JobEnd::Failed => (
                     format!("{} {what} failed: {see}", theme::FAILED),
@@ -2010,6 +2061,15 @@ mod tests {
         assert_eq!(
             text("documents", one(JobEnd::Partial, vec![Declined])).0,
             "◎ Did not run documents: not confirmed"
+        );
+        // Nobody could confirm it: what it needs, not "not confirmed".
+        assert_eq!(
+            text(
+                "documents",
+                one(JobEnd::Partial, vec![DestResult::Unconfirmed])
+            )
+            .0,
+            "◎ Did not run documents: it needs confirming, run it with Enter"
         );
         assert_eq!(
             text("documents", one(JobEnd::Failed, vec![failed])),
