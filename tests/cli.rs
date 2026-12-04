@@ -1636,21 +1636,15 @@ fn jobs_are_not_changed_while_they_run() {
     let path = fake_rclone_path("rclone v1.75.2");
     let mount = std::fs::canonicalize(home.path()).unwrap().join("Backup");
     config_with_recorded_drive(&home, &mount);
-    // A stand-in for a running OneFolder: `sleep`, under that name (on
-    // macOS the copy is signed again, or macOS kills it for its broken
-    // signature).
+    // A stand-in for a running OneFolder: `sleep`, through a link named
+    // onefolder. The process is named after the link (macOS `ps` gives
+    // the path it was started by, Linux the last part of that path), and
+    // no file is written, so Linux cannot refuse to run it as "Text file
+    // busy" (as it can a fresh copy, while a process another test forks
+    // still holds the copy's write handle).
     let bin = home.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy("/bin/sleep", bin.join("onefolder")).unwrap();
-    if MAC {
-        let signed = std::process::Command::new("/usr/bin/codesign")
-            .args(["-s", "-", "-f"])
-            .arg(bin.join("onefolder"))
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(signed.success());
-    }
+    std::os::unix::fs::symlink("/bin/sleep", bin.join("onefolder")).unwrap();
     let mut child = std::process::Command::new(bin.join("onefolder"))
         .arg("30")
         .spawn()
