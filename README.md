@@ -156,11 +156,11 @@ onefolder accounts list        # accounts, drive type and whether delta listing 
 onefolder accounts test        # checks every account can still reach OneDrive
 ```
 
-On a terminal, `onefolder accounts` opens the accounts list (Enter tests, `a` adds, `r` signs in again, `d` removes). `accounts list` prints it instead.
+On a terminal, `onefolder accounts` opens the accounts list (Enter tests, `a` adds, `r` signs in again, `d` removes). `accounts list` prints it instead. You can also add an account while making or editing a job: in a OneDrive destination, the Account choices end with `Add an account…` (see [Jobs](#jobs)).
 
 ### Jobs
 
-On a terminal, `onefolder jobs add` opens a form for the name, the source folder, exclude patterns, whether to copy hidden files, and the destinations. In the form's lists (the excludes and the destinations), as on the jobs list, `↑`/`↓` move the cursor and `j`/`k` move the highlighted item down or up; while you type an item, `j` and `k` are just letters. The same job can be made from flags:
+On a terminal, `onefolder jobs add` opens a form for the name, the source folder, exclude patterns, whether to copy hidden files, and the destinations. A OneDrive destination's Account choices end with `Add an account…`: Enter on it asks the same questions as `onefolder accounts add` and signs in through your browser, then brings you back to the form with everything you typed kept and the new account chosen (if the sign-in is cancelled or fails, the destination stays on the account it had). An account added this way is kept even if you then cancel the job. When there are more accounts than fit on the line, the choices scroll with `←`/`→`, and `…` shows there are more. In the form's lists (the excludes and the destinations), as on the jobs list, `↑`/`↓` move the cursor and `j`/`k` move the highlighted item down or up; while you type an item, `j` and `k` are just letters. The same job can be made from flags:
 
 ```bash
 onefolder jobs add documents \

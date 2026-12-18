@@ -177,6 +177,7 @@ pub async fn run(
                 label.clone(),
                 drive_type.map(DriveType::from),
                 *delta,
+                None,
             )
             .await
         }
@@ -240,7 +241,7 @@ pub async fn interactive(rclone: &Rclone) -> Result<ExitCode> {
         let (code, select, what) = match action? {
             Action::Back => return Ok(ExitCode::SUCCESS),
             Action::Add => (
-                add(ctx("accounts add"), None, None, false).await?,
+                add(ctx("accounts add"), None, None, false, None).await?,
                 None,
                 "Added".to_string(),
             ),
@@ -677,11 +678,44 @@ async fn sign_in(
     }
 }
 
+/// Adds an account for the job form's `Add an account…`: the questions,
+/// the browser sign-in, the check and the save of `onefolder accounts
+/// add`, printed through `ui::out` as there. Gives back the account when
+/// one was saved to config.toml; `None` when it was cancelled or failed,
+/// which the output says. Called with the job form's screen given up.
+pub async fn add_for_form(rclone: &Rclone, dry_run: bool) -> Result<Option<Account>> {
+    let ctx = Ctx {
+        rclone,
+        command: "accounts add",
+        json: false,
+        dry_run,
+    };
+    let mut added = None;
+    let result = add(ctx, None, None, false, Some(&mut added)).await;
+    kept_after(result, added)
+}
+
+/// What [`add_for_form`] gives back: the account whenever it was saved,
+/// even when `add` failed afterwards (writing its closing lines, say), so
+/// the form chooses it and the job is saved beside it; otherwise the
+/// error, or `None` when nothing was saved.
+fn kept_after(result: Result<ExitCode>, added: Option<Account>) -> Result<Option<Account>> {
+    match (result, added) {
+        (_, Some(account)) => Ok(Some(account)),
+        (Err(e), None) => Err(e),
+        (Ok(_), None) => Ok(None),
+    }
+}
+
+/// `onefolder accounts add`. When `added` is given (the job form's
+/// `Add an account…`), the account saved is put there, and the closing
+/// pointer to `onefolder jobs add` is left out, since a job is being made.
 async fn add(
     ctx: Ctx<'_>,
     label: Option<String>,
     drive_type: Option<DriveType>,
     delta: bool,
+    added: Option<&mut Option<Account>>,
 ) -> Result<ExitCode> {
     let file = match load_config(&ctx)? {
         Ok(f) => f,
@@ -844,6 +878,10 @@ async fn add(
         );
     }
     drop(guard);
+    let from_form = added.is_some();
+    if let Some(slot) = added {
+        *slot = Some(account.clone());
+    }
 
     if ctx.json {
         ctx.print(
@@ -880,10 +918,12 @@ async fn add(
                 ctx.paint(w, Tone::Warning)
             ))?;
         }
-        ctx.say(&ctx.paint(
-            "  Next: add a job that syncs a folder to it with: onefolder jobs add",
-            Tone::Dim,
-        ))?;
+        if !from_form {
+            ctx.say(&ctx.paint(
+                "  Next: add a job that syncs a folder to it with: onefolder jobs add",
+                Tone::Dim,
+            ))?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1388,6 +1428,26 @@ mod tests {
         let w = verify_timeout_warning("work");
         assert!(w.contains("within 30 seconds"), "{w}");
         assert!(w.ends_with("onefolder accounts test work"), "{w}");
+    }
+
+    /// An account saved before `add` failed is still handed back, so the
+    /// job form keeps it; with nothing saved the error stands.
+    #[test]
+    fn an_account_saved_before_a_failure_is_kept() {
+        let account = Account {
+            label: "home".into(),
+            remote: Account::remote_for("home"),
+            drive_type: DriveType::Personal,
+            added: None,
+            delta: false,
+        };
+        let failed = || Err(anyhow::anyhow!("could not write to stdout"));
+        let kept = kept_after(failed(), Some(account.clone())).unwrap();
+        assert_eq!(kept, Some(account.clone()));
+        let kept = kept_after(Ok(ExitCode::SUCCESS), Some(account.clone())).unwrap();
+        assert_eq!(kept, Some(account));
+        assert!(kept_after(failed(), None).is_err());
+        assert_eq!(kept_after(Ok(ExitCode::from(2)), None).unwrap(), None);
     }
 
     #[test]

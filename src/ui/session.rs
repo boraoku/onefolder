@@ -360,8 +360,8 @@ pub fn show_page() -> Result<()> {
 }
 
 /// Throws away input that is waiting: keys typed while nothing was
-/// listening.
-fn drain_keys() -> Result<()> {
+/// listening. Needs raw mode for keys not ended by Enter to be read.
+pub(super) fn drain_keys() -> Result<()> {
     while event::poll(std::time::Duration::ZERO).context("could not read a key")? {
         event::read().context("could not read a key")?;
     }

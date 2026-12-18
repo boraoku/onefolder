@@ -6,6 +6,19 @@ versioning; the release workflow publishes a version when its tag (such as
 the Unreleased section to `## <version> - <date>`, which dist uses as the
 release notes.
 
+## Unreleased
+
+### Added
+
+- You can add a OneDrive account while making or editing a job. In a
+  OneDrive destination, the Account choices now end with
+  `Add an account…`; press Enter on it to answer the usual questions and
+  sign in through your browser. You then come back to the job form with
+  everything you typed kept and the new account chosen; if you then
+  cancel the job, the account is kept and OneFolder says so. Before, the form
+  offered only the accounts you already had, so adding one meant leaving
+  the form and starting the job again.
+
 ## 0.6.1 - 2026-12-04
 
 ### Changed

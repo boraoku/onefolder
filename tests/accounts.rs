@@ -576,6 +576,18 @@ mod sign_in {
         home: Home,
     }
 
+    /// One step of [`Pty::run_typing`].
+    enum Step<'a> {
+        /// Wait this long.
+        Wait(Duration),
+        /// Wait until this is shown (30 seconds at most).
+        Seen(&'a str),
+        /// Type these bytes.
+        Keys(&'a [u8]),
+        /// Check what is shown so far; the run fails with the reason.
+        Check(fn(&str) -> bool, &'static str),
+    }
+
     impl Pty {
         fn new() -> Option<Pty> {
             let home = Home::new()?;
@@ -622,6 +634,18 @@ exec "{real}" "$@"
             env: &[(&str, String)],
             ctrl_c: Option<Duration>,
         ) -> (i32, String) {
+            self.run_typing(args, env, ctrl_c, &[])
+        }
+
+        /// [`Pty::run`], then the steps in order: waiting, waiting for text
+        /// to be shown, typing, or checking what is shown so far.
+        fn run_typing(
+            &self,
+            args: &[&str],
+            env: &[(&str, String)],
+            ctrl_c: Option<Duration>,
+            steps: &[Step<'_>],
+        ) -> (i32, String) {
             let bin = assert_cmd::cargo::cargo_bin!("onefolder");
             let mut cmd = std::process::Command::new("/usr/bin/script");
             if cfg!(target_os = "macos") {
@@ -657,16 +681,61 @@ exec "{real}" "$@"
             }
             let mut child = cmd.spawn().unwrap();
             let mut stdin = child.stdin.take().unwrap();
+            // stdout is read as it comes, so a step can wait for text.
+            let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let reader = {
+                let shown = shown.clone();
+                let mut stdout = child.stdout.take().unwrap();
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(n) = stdout.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        shown.lock().unwrap().extend_from_slice(&chunk[..n]);
+                    }
+                })
+            };
+            let text_now = || String::from_utf8_lossy(&shown.lock().unwrap()).replace("\r\n", "\n");
             if let Some(after) = ctrl_c {
                 std::thread::sleep(after);
                 stdin.write_all(b"\x03").unwrap();
                 stdin.flush().unwrap();
             }
+            let mut failed = Vec::new();
+            for step in steps {
+                match step {
+                    Step::Wait(after) => std::thread::sleep(*after),
+                    Step::Seen(text) => {
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while !text_now().contains(text) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        if !text_now().contains(text) {
+                            failed.push(format!("never shown: {text}"));
+                        }
+                    }
+                    Step::Keys(keys) => {
+                        // A command that ended early is reported by its output.
+                        if stdin.write_all(keys).and_then(|()| stdin.flush()).is_err() {
+                            break;
+                        }
+                    }
+                    Step::Check(check, what) => {
+                        if !check(&text_now()) {
+                            failed.push(what.to_string());
+                        }
+                    }
+                }
+            }
             // Keep the terminal's input open until the command is done.
-            let out = child.wait_with_output().unwrap();
+            let status = child.wait().unwrap();
             drop(stdin);
-            let text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
-            (out.status.code().unwrap_or(-1), text)
+            reader.join().unwrap();
+            let text = text_now();
+            assert!(failed.is_empty(), "{failed:?}\n{text}");
+            (status.code().unwrap_or(-1), text)
         }
     }
 
@@ -756,6 +825,85 @@ exec "{real}" "$@"
         );
         assert!(!pty.remotes().contains("onefolder-work"));
         assert_eq!(pty.home.config(), TEST_ACCOUNT);
+    }
+
+    /// `Add an account…` in the job form of `onefolder jobs add`: the
+    /// account flow runs off the form's screen, the form comes back with
+    /// the new account chosen, and the job saved after it keeps the
+    /// account in config.toml.
+    #[test]
+    fn an_account_added_from_the_job_form_is_kept_with_the_job() {
+        let Some(pty) = Pty::new() else { return };
+        pty.home.write_config(TEST_ACCOUNT);
+        let source = pty.home.path("papers");
+        fs::create_dir_all(&source).unwrap();
+        let source_keys = format!("\x1b[B\r{}\r", source.display());
+        const PAUSE: &str = "Press any key to go back to the job form.";
+        use Step::{Check, Keys, Seen, Wait};
+        let wait = |ms| Wait(Duration::from_millis(ms));
+        let steps = [
+            // The form's screen (drawn cell by cell, so its words cannot
+            // be waited for), the source, then a opens a new destination.
+            Seen("\x1b[?1049h"),
+            wait(800),
+            Keys(source_keys.as_bytes()),
+            wait(500),
+            Keys(b"\x1b[B\x1b[B\x1b[B\ra"),
+            // Account, onto Add an account…, and Enter.
+            wait(800),
+            Keys(b"\x1b[B\x1b[C\r"),
+            // The account flow: label, drive type, delta.
+            Seen("Label:"),
+            Keys(b"work\r"),
+            wait(800),
+            Keys(b"\r"),
+            Seen("Drive type: personal"),
+            wait(800),
+            Keys(b"\r"),
+            // Enter pressed twice while rclone signs in: thrown away, so
+            // the output stays until a key typed after it is shown.
+            Seen("FAKE: sign-in for onefolder-work"),
+            Keys(b"\r\r"),
+            Seen(PAUSE),
+            wait(1000),
+            Check(
+                |shown| {
+                    let at = shown.rfind(PAUSE).unwrap_or(0);
+                    !shown[at..].contains("\x1b[?1049h")
+                },
+                "the output was closed by a key typed during the sign-in",
+            ),
+            Keys(b"x"),
+            // Keep destination, then save the job.
+            wait(1500),
+            Keys(b"\x13"),
+            wait(800),
+            Keys(b"\x13"),
+        ];
+        let (code, shown) = pty.run_typing(
+            &["jobs", "add", "papers"],
+            &[("FAKE_SLEEP", "2".into())],
+            None,
+            &steps,
+        );
+        assert_eq!(code, 0, "{shown}");
+        assert!(shown.contains("Add a OneDrive account"), "{shown}");
+        assert!(
+            shown.contains("✓ Added work · personal · onefolder-work"),
+            "{shown}"
+        );
+        assert!(!shown.contains("Next: add a job"), "{shown}");
+        assert!(
+            shown.contains("Press any key to go back to the job form."),
+            "{shown}"
+        );
+        assert!(shown.contains("→ work: (drive root)"), "{shown}");
+        assert!(pty.remotes().contains("[onefolder-work]"));
+        let config = pty.home.config();
+        assert!(config.contains("label = \"test\""), "{config}");
+        assert!(config.contains("label = \"work\""), "{config}");
+        assert!(config.contains("name = \"papers\""), "{config}");
+        assert!(config.contains("account = \"work\""), "{config}");
     }
 
     #[test]

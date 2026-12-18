@@ -370,6 +370,24 @@ pub fn pause(prompt: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Throws away keys typed while nothing was listening (an Enter pressed
+/// while rclone signed in), so they neither close the output before it is
+/// read nor reach the next screen. Raw mode is taken for the moment when
+/// it is off, so a key not followed by Enter goes too, and left as it was.
+/// Does nothing when stdin is not a terminal.
+pub fn discard_typed_keys() -> anyhow::Result<()> {
+    if !std::io::stdin().is_terminal() {
+        return Ok(());
+    }
+    let raw = crossterm::terminal::is_raw_mode_enabled()?;
+    if raw {
+        return session::drain_keys();
+    }
+    crossterm::terminal::enable_raw_mode()?;
+    let _raw = RawMode;
+    session::drain_keys()
+}
+
 /// Waits for one key press on the terminal, after printing `prompt`.
 /// Used after a command's output, before a screen takes the terminal
 /// back. Returns at once when stdin is not a terminal.

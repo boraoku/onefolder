@@ -248,6 +248,17 @@ pub async fn run(args: &JobsArgs, rclone: &Rclone, json: bool, dry_run: bool) ->
 fn finish(command: &str, json: bool, result: Result<Checked<Done>>) -> Result<ExitCode> {
     match result? {
         Ok(Done::Interactive) => Ok(ExitCode::SUCCESS),
+        Ok(Done::Kept(added)) => {
+            crate::ui::out(&format!(
+                "{}\n",
+                theme::paint(
+                    &cancelled_with_accounts(&added),
+                    Tone::Dim,
+                    theme::colour_on_stdout()
+                )
+            ))?;
+            Ok(ExitCode::SUCCESS)
+        }
         Ok(Done::Report(r)) => {
             if json {
                 Envelope::success(command, !r.data.partial, &r.data).print()?;
@@ -269,6 +280,8 @@ fn finish(command: &str, json: bool, result: Result<Checked<Done>>) -> Result<Ex
 enum Done {
     /// The interactive screen already showed everything.
     Interactive,
+    /// The form was cancelled after these accounts were added from it.
+    Kept(Vec<String>),
     Report(Box<Report>),
 }
 
@@ -646,6 +659,7 @@ pub async fn interactive(paths: &Paths, rclone: &Rclone) -> Result<ExitCode> {
                 r.message()
             }
             Ok(Done::Interactive) => ("Nothing changed.".to_string(), Tone::Dim),
+            Ok(Done::Kept(added)) => (cancelled_with_accounts(&added), Tone::Dim),
             Err(f) => (format!("{} {}", theme::FAILED, f.message), Tone::Error),
         });
         let file = match load(paths) {
@@ -805,17 +819,100 @@ pub(crate) fn move_job(
 
 // ------------------------------------------------------------ capture
 
+/// How the job form ended, with what `Add an account…` did meanwhile.
+struct FormEnd {
+    outcome: Outcome,
+    /// True when the account flow ran at all: it may have saved
+    /// config.toml, even when it then failed.
+    add_tried: bool,
+    /// The labels of the accounts it saved, in order.
+    added: Vec<String>,
+}
+
 /// Runs the job form on a blocking thread (it waits on the terminal); the
-/// drive lookups it asks for run on this runtime through its handle.
-async fn run_form(ctx: jobform::Context) -> Result<Outcome> {
+/// drive lookups it asks for run on this runtime through its handle, and
+/// so does `Add an account…`, the flow of `onefolder accounts add`, whose
+/// output is then read before the form comes back (on the session's page,
+/// or on the normal screen with a key to go back). Keys typed while the
+/// flow worked are thrown away first, so they neither close the output
+/// unseen nor reach the form.
+async fn run_form(ctx: jobform::Context, rclone: &Rclone, dry_run: bool) -> Result<FormEnd> {
     let handle = tokio::runtime::Handle::current();
+    let rclone = rclone.clone();
     tokio::task::spawn_blocking(move || {
-        jobform::run(ctx, move |path: &Path| {
-            handle.block_on(volume::identify(path))
+        let lookups = handle.clone();
+        let mut add_tried = false;
+        let mut added = Vec::new();
+        let outcome = jobform::run(
+            ctx,
+            move |path: &Path| lookups.block_on(volume::identify(path)),
+            || {
+                add_tried = true;
+                let account = handle.block_on(super::accounts::add_for_form(&rclone, dry_run))?;
+                if let Some(a) = &account {
+                    added.push(a.label.clone());
+                }
+                let paused = crate::ui::discard_typed_keys().and_then(|()| {
+                    crate::ui::pause(&theme::paint(
+                        "\nPress any key to go back to the job form.",
+                        Tone::Dim,
+                        theme::colour_on_stdout(),
+                    ))
+                });
+                match (paused, account) {
+                    // The account is saved: the form chooses it even if
+                    // the pause after it failed.
+                    (_, Some(account)) => Ok(Some(account)),
+                    (Err(e), None) => Err(e),
+                    (Ok(()), None) => Ok(None),
+                }
+            },
+        )?;
+        Ok(FormEnd {
+            outcome,
+            add_tried,
+            added,
         })
     })
     .await
     .context("the job form stopped unexpectedly")?
+}
+
+/// The config to save the job into after the form. An account added from
+/// the form saved config.toml itself, so the copy loaded before the form
+/// may no longer have every account: whenever the account flow ran (even
+/// when it then failed, since it may have saved first), the file is read
+/// again, so the save keeps them and the job's destinations on them are
+/// valid. With no add tried, the copy loaded before is used, as always.
+fn config_after_form(paths: &Paths, file: ConfigFile, add_tried: bool) -> Checked<ConfigFile> {
+    if add_tried {
+        load(paths)
+    } else {
+        Ok(file)
+    }
+}
+
+/// What a cancelled form says when it added accounts, which are kept
+/// although the job is not saved.
+fn cancelled_with_accounts(added: &[String]) -> String {
+    match added {
+        [] => "Nothing changed.".to_string(),
+        [one] => format!("No job was saved; the account you added, {one}, is kept."),
+        [rest @ .., last] => format!(
+            "No job was saved; the accounts you added, {} and {last}, are kept.",
+            rest.join(", ")
+        ),
+    }
+}
+
+/// The result of a cancelled form: nothing to say, unless accounts were
+/// added from it.
+fn cancelled(added: Vec<String>) -> Checked<Done> {
+    if added.is_empty() {
+        Ok(Done::Interactive)
+    } else {
+        Ok(Done::Kept(added))
+    }
 }
 
 // ---------------------------------------------------------------- add
@@ -874,7 +971,7 @@ async fn add_with_form(
     name: Option<&str>,
     dry_run: bool,
 ) -> Result<Checked<Done>> {
-    let mut file = match load(paths) {
+    let file = match load(paths) {
         Ok(file) => file,
         Err(f) => return Ok(Err(f)),
     };
@@ -885,9 +982,22 @@ async fn add_with_form(
         name: name.map(str::to_string),
         rclone: Some(rclone.clone()),
     };
-    match run_form(ctx).await? {
-        Outcome::Cancelled => Ok(Ok(Done::Interactive)),
-        Outcome::Saved { job, notes } => commit(paths, &mut file, None, *job, notes, dry_run).await,
+    let end = run_form(ctx, rclone, dry_run).await?;
+    match end.outcome {
+        Outcome::Cancelled => Ok(cancelled(end.added)),
+        Outcome::Saved { job, notes } => {
+            let mut file = match config_after_form(paths, file, end.add_tried) {
+                Ok(file) => file,
+                Err(f) => return Ok(Err(f)),
+            };
+            if file.config.job(&job.name).is_some() {
+                return Ok(Err(Failure::invalid(format!(
+                    "there is already a job called {}",
+                    job.name
+                ))));
+            }
+            commit(paths, &mut file, None, *job, notes, dry_run).await
+        }
     }
 }
 
@@ -1725,7 +1835,7 @@ async fn edit_with_form(
         Ok(lock) => lock,
         Err(f) => return Ok(Err(f)),
     };
-    let mut file = match load(paths) {
+    let file = match load(paths) {
         Ok(file) => file,
         Err(f) => return Ok(Err(f)),
     };
@@ -1745,9 +1855,25 @@ async fn edit_with_form(
         name: None,
         rclone: Some(rclone.clone()),
     };
-    match run_form(ctx).await? {
-        Outcome::Cancelled => Ok(Ok(Done::Interactive)),
+    let end = run_form(ctx, rclone, dry_run).await?;
+    match end.outcome {
+        Outcome::Cancelled => Ok(cancelled(end.added)),
         Outcome::Saved { job, notes } => {
+            let mut file = match config_after_form(paths, file, end.add_tried) {
+                Ok(file) => file,
+                Err(f) => return Ok(Err(f)),
+            };
+            // The run lock held since before the form keeps the job in place.
+            if file.config.job(name).is_none() {
+                return Ok(Err(unknown_job(name, &file)));
+            }
+            // A new name must still be free in the file as it is now.
+            if job.name != name && file.config.job(&job.name).is_some() {
+                return Ok(Err(Failure::invalid(format!(
+                    "there is already a job called {}",
+                    job.name
+                ))));
+            }
             commit(paths, &mut file, Some(original), *job, notes, dry_run).await
         }
     }
@@ -1935,6 +2061,120 @@ mod tests {
             ));
         }
         std::fs::write(paths.config_file(), text).unwrap();
+    }
+
+    /// An account added from the job form saves config.toml while the
+    /// form is open: the job is then saved into the file as it is now, so
+    /// the new account stays and the job's destination on it is valid. The
+    /// copy loaded before the form would not have it, and saving that
+    /// copy would be refused (or, with the account left out, drop it).
+    #[tokio::test]
+    async fn a_job_saved_after_an_account_added_in_the_form_keeps_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(
+            paths.config_file(),
+            "# my accounts\nversion = 1\n\n[[accounts]]\nlabel = \"work\"\n\
+             remote = \"onefolder-work\"\ndrive_type = \"business\"\n",
+        )
+        .unwrap();
+        // Loaded before the form opens, as add_with_form does.
+        let held = load(&paths).unwrap();
+
+        // What accounts add saves meanwhile.
+        let mut during = load(&paths).unwrap();
+        during.config.accounts.push(Account {
+            label: "home".into(),
+            remote: Account::remote_for("home"),
+            drive_type: crate::model::DriveType::Personal,
+            added: None,
+            delta: false,
+        });
+        during.save().unwrap();
+
+        let mut job = Job::new("papers", dir.path().join("papers").display().to_string());
+        job.destinations = vec![Destination::onedrive(
+            "d-0001".into(),
+            "home".into(),
+            "Papers".into(),
+            Mode::OneWay,
+        )];
+
+        // The held copy is stale: its save is refused.
+        let mut stale = config_after_form(&paths, held, false).unwrap();
+        assert!(!config::validate_job(&job, &stale.config.accounts).is_empty());
+        let refused = commit(&paths, &mut stale, None, job.clone(), Vec::new(), false)
+            .await
+            .unwrap();
+        assert!(refused.is_err());
+
+        // With an account added, the file is read again first.
+        let held = load(&paths).unwrap();
+        let mut file = config_after_form(&paths, held, true).unwrap();
+        assert!(config::validate_job(&job, &file.config.accounts).is_empty());
+        commit(&paths, &mut file, None, job, Vec::new(), false)
+            .await
+            .unwrap()
+            .map_err(|f| f.message)
+            .unwrap();
+        let saved = load(&paths).unwrap();
+        let labels: Vec<_> = saved
+            .config
+            .accounts
+            .iter()
+            .map(|a| a.label.as_str())
+            .collect();
+        assert_eq!(labels, ["work", "home"]);
+        assert_eq!(saved.config.jobs.len(), 1);
+        assert_eq!(
+            saved.config.jobs[0].destinations[0].display(),
+            "home:Papers"
+        );
+        let text = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(text.starts_with("# my accounts\n"), "{text}");
+    }
+
+    #[test]
+    fn a_cancelled_form_says_which_added_accounts_are_kept() {
+        assert_eq!(cancelled_with_accounts(&[]), "Nothing changed.");
+        assert_eq!(
+            cancelled_with_accounts(&["home".into()]),
+            "No job was saved; the account you added, home, is kept."
+        );
+        assert_eq!(
+            cancelled_with_accounts(&["home".into(), "work".into(), "family".into()]),
+            "No job was saved; the accounts you added, home, work and family, are kept."
+        );
+        assert!(matches!(cancelled(Vec::new()), Ok(Done::Interactive)));
+        assert!(matches!(cancelled(vec!["home".into()]), Ok(Done::Kept(a)) if a == ["home"]));
+    }
+
+    /// An add that saved the account and then failed reports no account,
+    /// but the file is still read again because the flow ran.
+    #[test]
+    fn the_config_is_read_again_whenever_an_add_was_tried() {
+        let (_dir, paths) = three_job_config();
+        let held = load(&paths).unwrap();
+        let mut during = load(&paths).unwrap();
+        during.config.accounts.push(Account {
+            label: "home".into(),
+            remote: Account::remote_for("home"),
+            drive_type: crate::model::DriveType::Personal,
+            added: None,
+            delta: false,
+        });
+        during.save().unwrap();
+        let kept = config_after_form(&paths, held, false).unwrap();
+        assert!(kept.config.accounts.is_empty(), "no add tried: as loaded");
+        let held = load(&paths).unwrap();
+        let mut stale = held;
+        stale.config.accounts.clear();
+        let file = config_after_form(&paths, stale, true).unwrap();
+        assert_eq!(file.config.accounts.len(), 1);
     }
 
     fn screen_of(paths: &Paths) -> screen::Screen {

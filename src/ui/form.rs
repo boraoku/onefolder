@@ -7,6 +7,9 @@
 //! edits a text field, opens a picker, a list or the rows, or presses a
 //! button; ←→ and h/l change a picker or toggle in place; Ctrl-S submits;
 //! Esc cancels (asking for a second Esc when something changed).
+//! A picker whose last option is an action ([`Field::with_action`], such
+//! as the job form's `Add an account…`) reports Enter on that option as
+//! [`FormEvent::Pressed`] rather than opening the choice.
 //! Inside an edit, Enter confirms and Esc undoes. Inside a list or the
 //! rows, as on the Jobs screen, ↑↓ move the cursor and j/k move the
 //! highlighted item down or up (J/K too, as Shift+j/k arrive); while an
@@ -113,6 +116,9 @@ pub struct Field {
     validate: Option<Validator>,
     /// Set for a folder field: Tab completes and `b` browses.
     pub folder: Option<Folder>,
+    /// Set for a picker whose last option is an action: the word the key
+    /// hints give Enter on it, such as `add`.
+    action: Option<&'static str>,
 }
 
 impl Field {
@@ -126,6 +132,7 @@ impl Field {
             visible: true,
             validate: None,
             folder: None,
+            action: None,
         }
     }
 
@@ -222,6 +229,23 @@ impl Field {
         self
     }
 
+    /// Makes the last option of a picker an action rather than a value:
+    /// Enter on it reports [`FormEvent::Pressed`] with the field's key, and
+    /// the key hints say `enter <word>`. Moving onto it with ←→ does
+    /// nothing more than move.
+    pub fn with_action(mut self, word: &'static str) -> Field {
+        self.action = Some(word);
+        self
+    }
+
+    /// The hint word when the picker is on its action option.
+    fn on_action(&self) -> Option<&'static str> {
+        match &self.kind {
+            Kind::Picker { options, selected } if *selected + 1 == options.len() => self.action,
+            _ => None,
+        }
+    }
+
     pub fn with_validator(mut self, validate: Validator) -> Field {
         self.validate = Some(validate);
         self
@@ -262,7 +286,8 @@ pub enum FormEvent {
     Changed(&'static str),
     /// An action on a rows field, for the owner to carry out.
     Row(&'static str, RowAction),
-    /// A button with [`ButtonAction::Press`] was pressed.
+    /// A button with [`ButtonAction::Press`] was pressed, or Enter on the
+    /// action option of a picker ([`Field::with_action`]).
     Pressed(&'static str),
     /// The folder field wants the folder browser (`b`, or Ctrl-B while
     /// editing, which keeps the text typed so far).
@@ -441,6 +466,29 @@ impl Form {
     pub fn set_visible(&mut self, key: &str, visible: bool) {
         if let Some(f) = self.field_mut(key) {
             f.visible = visible;
+        }
+    }
+
+    /// Replaces the help line shown under a field while it has the focus.
+    pub fn set_help(&mut self, key: &str, help: Option<String>) {
+        if let Some(f) = self.field_mut(key) {
+            f.help = help;
+        }
+    }
+
+    /// Replaces a picker's options and puts it on `chosen` (kept in
+    /// range). Ends any choosing in progress on that field, back in the
+    /// field list.
+    pub fn set_choices(&mut self, key: &str, new_options: Vec<String>, chosen: usize) {
+        let Some(i) = self.index(key) else {
+            return;
+        };
+        if let Kind::Picker { options, selected } = &mut self.fields[i].kind {
+            *selected = chosen.min(new_options.len().saturating_sub(1));
+            *options = new_options;
+        }
+        if i == self.focus && matches!(self.state, State::Picking { .. }) {
+            self.state = State::Nav;
         }
     }
 
@@ -766,6 +814,7 @@ impl Form {
             };
         };
         let fkey = field.key;
+        let on_action = field.on_action().is_some();
         match key.code {
             KeyCode::Tab | KeyCode::Down | KeyCode::Char('j') => self.move_focus(1),
             KeyCode::BackTab | KeyCode::Up | KeyCode::Char('k') => self.move_focus(-1),
@@ -785,6 +834,9 @@ impl Form {
                     let end = input.value().chars().count();
                     *input = input.clone().with_cursor(end);
                     self.state = State::EditText { backup };
+                }
+                Kind::Picker { .. } if on_action => {
+                    return FormEvent::Pressed(fkey);
                 }
                 Kind::Picker { selected, .. } => {
                     self.state = State::Picking { backup: *selected };
@@ -900,7 +952,11 @@ impl Form {
             | KeyCode::Char(' ') => self.step_choice(1),
             KeyCode::Enter => {
                 self.state = State::Nav;
-                FormEvent::None
+                let field = &self.fields[self.focus];
+                match field.on_action() {
+                    Some(_) => FormEvent::Pressed(field.key),
+                    None => FormEvent::None,
+                }
             }
             KeyCode::Tab => {
                 self.state = State::Nav;
@@ -1134,7 +1190,16 @@ impl Form {
                     self.fields.get(self.focus).map(|f| &f.kind),
                     Some(Kind::Picker { .. } | Kind::Toggle { .. })
                 );
-                if self.focused_folder() {
+                let action = self.fields.get(self.focus).and_then(Field::on_action);
+                if let Some(word) = action {
+                    format!(
+                        "tab {}{} move {d} {}{} choose {d} enter {word} {d} ctrl-s save {d} esc cancel",
+                        theme::UP,
+                        theme::DOWN,
+                        '←',
+                        '→'
+                    )
+                } else if self.focused_folder() {
                     format!(
                         "tab {}{} move {d} enter edit {d} b browse {d} ctrl-s save {d} esc cancel",
                         theme::UP,
@@ -1160,7 +1225,10 @@ impl Form {
                 format!("tab complete {d} ctrl-b browse {d} enter done {d} esc undo")
             }
             State::EditText { .. } => format!("enter done {d} esc undo {d} tab next"),
-            State::Picking { .. } => format!("←→ choose {d} enter done {d} esc undo"),
+            State::Picking { .. } => match self.fields.get(self.focus).and_then(Field::on_action) {
+                Some(word) => format!("←→ choose {d} enter {word} {d} esc undo"),
+                None => format!("←→ choose {d} enter done {d} esc undo"),
+            },
             State::List { .. } => format!(
                 "{}{} move {d} enter edit {d} a add {d} d delete {d} j/k reorder {d} esc done",
                 theme::UP,
@@ -1262,22 +1330,35 @@ impl Form {
                 }
                 Kind::Picker { options, selected } => {
                     let picking = focused && matches!(self.state, State::Picking { .. });
-                    for (n, option) in options.iter().enumerate() {
-                        if n > 0 {
+                    let items: Vec<String> = options
+                        .iter()
+                        .enumerate()
+                        .map(|(n, option)| {
+                            let glyph = if n == *selected {
+                                theme::SELECTED
+                            } else {
+                                theme::UNSELECTED
+                            };
+                            format!("{glyph} {option}")
+                        })
+                        .collect();
+                    let (lo, hi) = picker_window(&items, *selected, value_width);
+                    if lo > 0 {
+                        head.push(Span::styled(PICKER_MORE_LEFT, theme::style(Tone::Dim)));
+                    }
+                    for (n, item) in items.into_iter().enumerate().take(hi + 1).skip(lo) {
+                        if n > lo {
                             head.push(Span::raw("  "));
                         }
-                        let (glyph, tone) = if n == *selected {
-                            (
-                                theme::SELECTED,
-                                if picking { Tone::Accent } else { Tone::Bold },
-                            )
-                        } else {
-                            (theme::UNSELECTED, Tone::Plain)
+                        let tone = match (n == *selected, picking) {
+                            (true, true) => Tone::Accent,
+                            (true, false) => Tone::Bold,
+                            (false, _) => Tone::Plain,
                         };
-                        head.push(Span::styled(
-                            format!("{glyph} {option}"),
-                            theme::style(tone),
-                        ));
+                        head.push(Span::styled(item, theme::style(tone)));
+                    }
+                    if hi + 1 < options.len() {
+                        head.push(Span::styled(PICKER_MORE_RIGHT, theme::style(Tone::Dim)));
                     }
                     lines.push(Line::from(head));
                 }
@@ -1493,6 +1574,60 @@ impl Form {
     }
 }
 
+/// Shown before a picker's options when some on the left are out of view.
+const PICKER_MORE_LEFT: &str = "… ";
+/// Shown after a picker's options when some on the right are out of view.
+const PICKER_MORE_RIGHT: &str = "  …";
+
+/// The options of a picker to show, first and last, in `width` columns:
+/// all of them when they fit (so a picker that fits is drawn as it always
+/// was), otherwise as many as fit around the selected one, which is always
+/// in view, leaving room for the `…` markers on the cut side or sides. The
+/// window starts at the first option when the selected one is in it.
+fn picker_window(items: &[String], selected: usize, width: usize) -> (usize, usize) {
+    let n = items.len();
+    if n == 0 {
+        return (0, 0);
+    }
+    let selected = selected.min(n - 1);
+    let widths: Vec<usize> = items.iter().map(|i| crate::ui::width(i)).collect();
+    let span = |lo: usize, hi: usize| {
+        let options: usize = widths[lo..=hi].iter().sum::<usize>() + 2 * (hi - lo);
+        let left = if lo > 0 {
+            crate::ui::width(PICKER_MORE_LEFT)
+        } else {
+            0
+        };
+        let right = if hi + 1 < n {
+            crate::ui::width(PICKER_MORE_RIGHT)
+        } else {
+            0
+        };
+        options + left + right
+    };
+    if span(0, n - 1) <= width {
+        return (0, n - 1);
+    }
+    // From the first option, as far as fits.
+    let mut hi = 0;
+    while hi + 1 < n && span(0, hi + 1) <= width {
+        hi += 1;
+    }
+    if selected <= hi {
+        return (0, hi);
+    }
+    // Otherwise end on the selected one, reach back as far as fits, then
+    // forward with what is left.
+    let (mut lo, mut hi) = (selected, selected);
+    while lo > 0 && span(lo - 1, hi) <= width {
+        lo -= 1;
+    }
+    while hi + 1 < n && span(lo, hi + 1) <= width {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
 fn cursor_glyph(here: bool) -> Span<'static> {
     if here {
         Span::styled(format!("{} ", theme::CURSOR), theme::style(Tone::Accent))
@@ -1588,6 +1723,84 @@ mod tests {
         );
         form.subtitle = Some("new".into());
         form
+    }
+
+    /// A picker whose last option is an action: Enter there reports it,
+    /// the arrows only move, and the hints say what Enter does.
+    #[test]
+    fn enter_on_a_pickers_action_option_is_pressed() {
+        let mut f = Form::new(
+            "Destination",
+            vec![Field::picker(
+                "account",
+                "Account",
+                vec!["work".into(), "Add an account…".into()],
+                0,
+            )
+            .with_action("add")],
+        );
+        assert!(f.hints().contains("choose"));
+        assert!(!f.hints().contains("enter add"));
+        assert_eq!(
+            f.handle_key(key(KeyCode::Right)),
+            FormEvent::Changed("account")
+        );
+        assert!(f.hints().contains("enter add"), "{}", f.hints());
+        assert_eq!(
+            f.handle_key(key(KeyCode::Enter)),
+            FormEvent::Pressed("account")
+        );
+        assert!(!f.is_editing());
+        // While choosing: Enter on it reports it and ends the choosing.
+        f.handle_key(key(KeyCode::Left));
+        assert_eq!(f.handle_key(key(KeyCode::Enter)), FormEvent::None);
+        assert!(f.is_editing());
+        f.handle_key(key(KeyCode::Right));
+        assert_eq!(f.hints(), "←→ choose · enter add · esc undo");
+        assert_eq!(
+            f.handle_key(key(KeyCode::Enter)),
+            FormEvent::Pressed("account")
+        );
+        assert!(!f.is_editing());
+        // New choices keep the selection in range.
+        f.set_choices(
+            "account",
+            vec!["work".into(), "home".into(), "Add an account…".into()],
+            1,
+        );
+        assert_eq!(f.picked("account"), 1);
+        f.set_choices("account", vec!["Add an account…".into()], 5);
+        assert_eq!(f.picked("account"), 0);
+        // A picker without an action opens on Enter as before.
+        let mut plain = Form::new(
+            "Destination",
+            vec![Field::picker(
+                "mode",
+                "Mode",
+                vec!["a".into(), "b".into()],
+                1,
+            )],
+        );
+        assert_eq!(plain.handle_key(key(KeyCode::Enter)), FormEvent::None);
+        assert!(plain.is_editing());
+    }
+
+    #[test]
+    fn a_picker_window_keeps_the_selected_option_in_view() {
+        let items: Vec<String> = ["● aaaa", "○ bbbb", "○ cccc", "○ dddd"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // All fit (6 * 4 + 2 * 3 = 30): all shown, as always.
+        assert_eq!(picker_window(&items, 3, 30), (0, 3));
+        // 20 columns: from the first while the selected one is in reach.
+        assert_eq!(picker_window(&items, 0, 20), (0, 1));
+        assert_eq!(picker_window(&items, 1, 20), (0, 1));
+        // Further on: ending on it, with `… ` before.
+        assert_eq!(picker_window(&items, 3, 20), (2, 3));
+        assert_eq!(picker_window(&items, 2, 20), (1, 2));
+        // Too narrow for even one: the selected one alone.
+        assert_eq!(picker_window(&items, 2, 3), (2, 2));
     }
 
     #[test]

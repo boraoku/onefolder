@@ -1,0 +1,26 @@
+---
+source: src/ui/jobform.rs
+expression: value
+---
+"                                                                                "
+"  New destination  for documents                                                "
+"                                                                                "
+"    Type          ● OneDrive  ○ Local folder or drive                           "
+"  ➤ Account       … ○ family-shared  ○ personal  ● Add an account…              "
+"                  Enter adds an account; you sign in through your browser       "
+"    Folder        drive root                                                    "
+"    Mode          ● one-way  ○ two-way                                          "
+"    Keep destination                                                            "
+"    Back                                                                        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"  tab ↑↓ move · ←→ choose · enter add · ctrl-s save · esc cancel                "
+"                                                                                "
