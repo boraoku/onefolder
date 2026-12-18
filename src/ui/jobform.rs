@@ -2036,8 +2036,10 @@ mod tests {
         d.press(KeyCode::Char('a'));
         d.typed("*.tmp");
         d.press(KeyCode::Enter);
-        // Another destination first, which must stay.
-        add_local(&mut d, "/Volumes/Backup/Papers");
+        // Another destination first, which must stay. A folder that is a
+        // full path on Windows too.
+        let backup = tempfile::tempdir().unwrap();
+        add_local(&mut d, &backup.path().join("Papers").display().to_string());
         d.focus("dests");
         d.press(KeyCode::Char('a'));
         d.edit("remote", "Backups/Papers");
